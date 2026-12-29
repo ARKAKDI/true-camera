@@ -1,0 +1,50 @@
+name: TrueCamera
+options:
+  bundleIdPrefix: com.arkakdi
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  TrueCamera:
+    type: application
+    platform: iOS
+    sources: [TrueCamera]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.arkakdi.truecamera
+        TARGETED_DEVICE_FAMILY: "1"
+    info:
+      path: TrueCamera/Info.plist
+      properties:
+        CFBundleDisplayName: True Camera
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        NSCameraUsageDescription: Камеры нужны, чтобы снимать видео и глубину с LiDAR и датчика Face ID.
+        NSMicrophoneUsageDescription: Микрофон нужен, чтобы записывать звук к видео.
+        NSPhotoLibraryAddUsageDescription: Доступ нужен, чтобы сохранять записанные видео в Фото.
+  TrueCameraTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Tests]
+    dependencies:
+      - target: TrueCamera
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  TrueCamera:
+    build:
+      targets:
+        TrueCamera: all
+        TrueCameraTests: [test]
+    test:
+      targets: [TrueCameraTests]

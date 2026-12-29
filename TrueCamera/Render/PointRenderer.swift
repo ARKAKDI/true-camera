@@ -1,0 +1,302 @@
+import CoreVideo
+import Metal
+import simd
+
+struct PointStyle: Equatable {
+    var colored = true
+    /// Points across the short side of the frame.
+    var density: Double = 140
+    /// Points farther than this many metres are not drawn.
+    var range: Double = 4
+    /// Turn of the view, in radians, set by dragging.
+    var yaw: Float = 0
+    var pitch: Float = 0
+    /// Slowly swings the common 3D scene.
+    var sway = true
+}
+
+/// Pinhole parameters in the pixels of the depth map.
+struct DepthIntrinsics: Codable, Equatable {
+    var fx: Float
+    var fy: Float
+    var cx: Float
+    var cy: Float
+
+    /// Used when the system delivers no calibration.
+    static func fallback(width: Int, height: Int) -> DepthIntrinsics {
+        DepthIntrinsics(fx: Float(width) * 0.8, fy: Float(width) * 0.8,
+                        cx: Float(width) / 2, cy: Float(height) / 2)
+    }
+}
+
+/// One depth frame. `depth` must be kCVPixelFormatType_DepthFloat16 and Metal-compatible.
+struct DepthFrame {
+    var depth: CVPixelBuffer
+    var intrinsics: DepthIntrinsics
+    var isFront: Bool
+
+    var width: Int { CVPixelBufferGetWidth(depth) }
+    var height: Int { CVPixelBufferGetHeight(depth) }
+}
+
+/// Draws depth maps as dots on a black background.
+/// Not thread-safe: use each instance from one queue.
+final class PointRenderer {
+    // Layouts must match Points.metal.
+    private struct CloudUniforms {
+        var transform: simd_float4x4
+        var intrinsics: SIMD4<Float>
+        var depthSize: SIMD2<Float>
+        var grid: SIMD2<UInt32>
+        var focalPixels: Float
+        var nearZ: Float
+        var farZ: Float
+        var palette: UInt32
+    }
+
+    private struct LineVertex {
+        var position: SIMD4<Float>
+        var color: SIMD4<Float>
+    }
+
+    static let sceneSize = (width: 1920, height: 1080)
+    private static let near: Float = 0.05
+    private static let far: Float = 40
+
+    private let device: MTLDevice
+    private let queue: MTLCommandQueue
+    private let pointPipeline: MTLRenderPipelineState
+    private let linePipeline: MTLRenderPipelineState
+    private let depthState: MTLDepthStencilState
+    private let textureCache: CVMetalTextureCache
+    private var pool: CVPixelBufferPool?
+    private var zBuffer: MTLTexture?
+    private var pivot: Float = 0
+
+    init?() {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue(),
+              let library = device.makeDefaultLibrary() else { return nil }
+
+        func pipeline(_ vertex: String, _ fragment: String) -> MTLRenderPipelineState? {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: vertex)
+            descriptor.fragmentFunction = library.makeFunction(name: fragment)
+            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            descriptor.depthAttachmentPixelFormat = .depth32Float
+            return try? device.makeRenderPipelineState(descriptor: descriptor)
+        }
+
+        let depthDescriptor = MTLDepthStencilDescriptor()
+        depthDescriptor.depthCompareFunction = .less
+        depthDescriptor.isDepthWriteEnabled = true
+        var cache: CVMetalTextureCache?
+        CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
+        guard let points = pipeline("pointVertex", "pointFragment"),
+              let lines = pipeline("lineVertex", "lineFragment"),
+              let depthState = device.makeDepthStencilState(descriptor: depthDescriptor),
+              let cache else { return nil }
+        self.device = device
+        self.queue = queue
+        self.pointPipeline = points
+        self.linePipeline = lines
+        self.depthState = depthState
+        self.textureCache = cache
+    }
+
+    /// Portrait output size for a landscape depth map.
+    static func outputSize(depthWidth: Int, depthHeight: Int) -> (width: Int, height: Int) {
+        (1080, 1080 * depthWidth / depthHeight / 2 * 2)
+    }
+
+    /// The cloud as its own camera sees it, turned by the style's yaw and pitch around the subject.
+    func renderView(_ frame: DepthFrame, style: PointStyle) -> CVPixelBuffer? {
+        let size = Self.outputSize(depthWidth: frame.width, depthHeight: frame.height)
+        updatePivot(frame.depth, range: Float(style.range))
+        let long = Float(frame.width), short = Float(frame.height)
+        let i = frame.intrinsics
+        // After the turn to portrait the sensor's rows run right to left and its columns top to bottom.
+        let projection = Self.projection(focalX: 2 * i.fy / short, focalY: 2 * i.fx / long,
+                                         centerX: 2 * (short - i.cy) / short - 1, centerY: 2 * i.cx / long - 1)
+        let turn = Self.translation(0, 0, pivot)
+            * Self.rotationX(style.pitch) * Self.rotationY(style.yaw)
+            * Self.translation(0, 0, -pivot)
+        return draw([(frame, projection * turn)], lines: [], linesTransform: projection,
+                    focalPixels: i.fy / short * Float(size.width), size: size, style: style)
+    }
+
+    /// Both clouds around the phone, seen from the side, with the outlines of the two cameras.
+    func renderScene(_ frames: [DepthFrame], style: PointStyle) -> CVPixelBuffer? {
+        let size = Self.sceneSize
+        let focal: Float = 1.6  // in half-heights
+        let projection = Self.projection(focalX: focal * Float(size.height) / Float(size.width), focalY: focal,
+                                         centerX: 0, centerY: 0)
+        let view = projection
+            * Self.translation(0, 0, Float(style.range) * 1.1)
+            * Self.rotationX(style.pitch - 0.35) * Self.rotationY(style.yaw + .pi / 2)
+        let front = Self.rotationY(.pi)  // the front camera looks the opposite way
+        var lines: [LineVertex] = []
+        for frame in frames {
+            lines += Self.outline(of: frame, model: frame.isFront ? front : matrix_identity_float4x4,
+                                  length: Float(style.range) * 0.12)
+        }
+        return draw(frames.map { ($0, $0.isFront ? view * front : view) }, lines: lines, linesTransform: view,
+                    focalPixels: focal * Float(size.height) / 2, size: size, style: style)
+    }
+
+    private func draw(_ clouds: [(frame: DepthFrame, transform: simd_float4x4)],
+                      lines: [LineVertex], linesTransform: simd_float4x4,
+                      focalPixels: Float, size: (width: Int, height: Int), style: PointStyle) -> CVPixelBuffer? {
+        guard let output = makeOutput(width: size.width, height: size.height),
+              let target = texture(output, format: .bgra8Unorm),
+              let targetTexture = CVMetalTextureGetTexture(target),
+              let zBuffer = makeZBuffer(width: size.width, height: size.height),
+              let commands = queue.makeCommandBuffer() else { return nil }
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = targetTexture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        pass.depthAttachment.texture = zBuffer
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.storeAction = .dontCare
+        pass.depthAttachment.clearDepth = 1
+        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return nil }
+        encoder.setDepthStencilState(depthState)
+
+        var sources: [CVMetalTexture] = []
+        encoder.setRenderPipelineState(pointPipeline)
+        for (frame, transform) in clouds {
+            guard let source = texture(frame.depth, format: .r16Float),
+                  let sourceTexture = CVMetalTextureGetTexture(source) else { continue }
+            sources.append(source)
+            let short = min(max(Int(style.density), 20), frame.height)
+            let long = short * frame.width / frame.height
+            var uniforms = CloudUniforms(
+                transform: transform,
+                intrinsics: SIMD4(frame.intrinsics.fx, frame.intrinsics.fy, frame.intrinsics.cx, frame.intrinsics.cy),
+                depthSize: SIMD2(Float(frame.width), Float(frame.height)),
+                grid: SIMD2(UInt32(long), UInt32(short)),
+                focalPixels: focalPixels, nearZ: 0.2, farZ: Float(style.range),
+                palette: style.colored ? (frame.isFront ? 2 : 1) : 0)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<CloudUniforms>.stride, index: 0)
+            encoder.setVertexTexture(sourceTexture, index: 0)
+            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: long * short)
+        }
+        if !lines.isEmpty {
+            var transform = linesTransform
+            encoder.setRenderPipelineState(linePipeline)
+            encoder.setVertexBytes(lines, length: MemoryLayout<LineVertex>.stride * lines.count, index: 0)
+            encoder.setVertexBytes(&transform, length: MemoryLayout<simd_float4x4>.stride, index: 1)
+            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: lines.count)
+        }
+        encoder.endEncoding()
+        commands.commit()
+        // The textures must outlive the GPU work, and the frame is needed right away.
+        withExtendedLifetime(sources) { commands.waitUntilCompleted() }
+        return commands.status == .completed ? output : nil
+    }
+
+    // MARK: Geometry. Camera space is x right, y down, z forward.
+
+    private static func projection(focalX: Float, focalY: Float, centerX: Float, centerY: Float) -> simd_float4x4 {
+        let a = far / (far - near)
+        return simd_float4x4(columns: (
+            SIMD4(focalX, 0, 0, 0),
+            SIMD4(0, -focalY, 0, 0),
+            SIMD4(centerX, -centerY, a, 1),
+            SIMD4(0, 0, -near * a, 0)))
+    }
+
+    private static func translation(_ x: Float, _ y: Float, _ z: Float) -> simd_float4x4 {
+        var m = matrix_identity_float4x4
+        m.columns.3 = SIMD4(x, y, z, 1)
+        return m
+    }
+
+    private static func rotationX(_ angle: Float) -> simd_float4x4 {
+        simd_float4x4(simd_quatf(angle: angle, axis: SIMD3(1, 0, 0)))
+    }
+
+    private static func rotationY(_ angle: Float) -> simd_float4x4 {
+        simd_float4x4(simd_quatf(angle: angle, axis: SIMD3(0, 1, 0)))
+    }
+
+    private static func outline(of frame: DepthFrame, model: simd_float4x4, length: Float) -> [LineVertex] {
+        let x = Float(frame.height) / 2 / frame.intrinsics.fy * length
+        let y = Float(frame.width) / 2 / frame.intrinsics.fx * length
+        let color: SIMD4<Float> = frame.isFront ? SIMD4(1, 0.55, 0.5, 1) : SIMD4(0.35, 0.9, 0.6, 1)
+        let apex = model * SIMD4<Float>(0, 0, 0, 1)
+        let corners = [(-x, -y), (x, -y), (x, y), (-x, y)].map { model * SIMD4<Float>($0.0, $0.1, length, 1) }
+        var lines: [LineVertex] = []
+        for i in 0..<4 {
+            for point in [apex, corners[i], corners[i], corners[(i + 1) % 4]] {
+                lines.append(LineVertex(position: point, color: color))
+            }
+        }
+        return lines
+    }
+
+    /// Follows the median distance in the middle of the frame, so that the view turns around the subject.
+    private func updatePivot(_ depth: CVPixelBuffer, range: Float) {
+        CVPixelBufferLockBaseAddress(depth, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depth, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(depth) else { return }
+        let width = CVPixelBufferGetWidth(depth), height = CVPixelBufferGetHeight(depth)
+        let rowBytes = CVPixelBufferGetBytesPerRow(depth)
+        var samples: [Float] = []
+        for i in 0..<9 {
+            let row = (base + (height / 4 + height / 2 * i / 8) * rowBytes).assumingMemoryBound(to: Float16.self)
+            for j in 0..<9 {
+                let z = Float(row[width / 4 + width / 2 * j / 8])
+                if z.isFinite, z > 0.05, z < range { samples.append(z) }
+            }
+        }
+        guard !samples.isEmpty else {
+            if pivot == 0 { pivot = range / 2 }
+            return
+        }
+        samples.sort()
+        let median = samples[samples.count / 2]
+        pivot = pivot == 0 ? median : pivot + (median - pivot) * 0.1
+    }
+
+    // MARK: Buffers
+
+    private func texture(_ buffer: CVPixelBuffer, format: MTLPixelFormat) -> CVMetalTexture? {
+        var texture: CVMetalTexture?
+        CVMetalTextureCacheCreateTextureFromImage(nil, textureCache, buffer, nil, format,
+                                                  CVPixelBufferGetWidth(buffer), CVPixelBufferGetHeight(buffer),
+                                                  0, &texture)
+        return texture
+    }
+
+    private func makeZBuffer(width: Int, height: Int) -> MTLTexture? {
+        if let zBuffer, zBuffer.width == width, zBuffer.height == height { return zBuffer }
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float, width: width, height: height, mipmapped: false)
+        descriptor.usage = .renderTarget
+        descriptor.storageMode = .private
+        zBuffer = device.makeTexture(descriptor: descriptor)
+        return zBuffer
+    }
+
+    /// Every renderer instance produces frames of one size, so one pool is enough.
+    private func makeOutput(width: Int, height: Int) -> CVPixelBuffer? {
+        if pool == nil {
+            let attributes: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+            ]
+            CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool)
+        }
+        guard let pool else { return nil }
+        var buffer: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer)
+        return buffer
+    }
+}

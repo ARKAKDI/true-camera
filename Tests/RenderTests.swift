@@ -1,0 +1,123 @@
+import AVFoundation
+import UIKit
+import XCTest
+@testable import TrueCamera
+
+/// Files land in $OUT_DIR when CI sets it, so that a person can look at the pictures.
+final class RenderTests: XCTestCase {
+    private var folder: URL {
+        ProcessInfo.processInfo.environment["OUT_DIR"].map { URL(fileURLWithPath: $0) } ?? FileManager.default.temporaryDirectory
+    }
+
+    /// A ball 0.6 m away in front of a wall, off-centre so that a wrong turn or flip is visible.
+    /// Sensor space is landscape; +x there is down in portrait and +y is left.
+    private func ball(wall: Float, isFront: Bool) throws -> DepthFrame {
+        let width = 640, height = 480
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_DepthFloat16, [
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+        ] as CFDictionary, &buffer)
+        let depth = try XCTUnwrap(buffer)
+        CVPixelBufferLockBaseAddress(depth, [])
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(depth))
+        for y in 0..<height {
+            let row = (base + y * CVPixelBufferGetBytesPerRow(depth)).assumingMemoryBound(to: Float16.self)
+            for x in 0..<width {
+                let dx = Float(x - 160) / 120, dy = Float(y - 160) / 120
+                let r = dx * dx + dy * dy
+                // Right quarter of the sensor (bottom of the portrait frame) has no data.
+                row[x] = x > 560 ? .nan : r < 1 ? Float16(0.6 - 0.12 * (1 - r).squareRoot()) : Float16(wall)
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(depth, [])
+        return DepthFrame(depth: depth, intrinsics: DepthIntrinsics(fx: 560, fy: 560, cx: 320, cy: 240), isFront: isFront)
+    }
+
+    private func brightness(_ buffer: CVPixelBuffer, x: ClosedRange<Double>, y: ClosedRange<Double>) -> Double {
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        let width = Double(CVPixelBufferGetWidth(buffer)), height = Double(CVPixelBufferGetHeight(buffer))
+        let base = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
+        var sum = 0.0, count = 0.0
+        for py in Int(y.lowerBound * height)..<Int(y.upperBound * height) {
+            for px in Int(x.lowerBound * width)..<Int(x.upperBound * width) {
+                sum += Double(base[py * CVPixelBufferGetBytesPerRow(buffer) + px * 4 + 1])
+                count += 1
+            }
+        }
+        return sum / count
+    }
+
+    private func save(_ buffer: CVPixelBuffer, _ name: String) throws {
+        let image = CIImage(cvPixelBuffer: buffer)
+        let cg = try XCTUnwrap(CIContext().createCGImage(image, from: image.extent))
+        try XCTUnwrap(UIImage(cgImage: cg).pngData()).write(to: folder.appendingPathComponent(name))
+    }
+
+    func testViewIsUprightDotsOnBlack() throws {
+        let renderer = try XCTUnwrap(PointRenderer())
+        var style = PointStyle()
+        style.colored = false
+        let image = try XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true), style: style))
+        try save(image, "view_white.png")
+        XCTAssertEqual(CVPixelBufferGetWidth(image), 1080)
+        XCTAssertEqual(CVPixelBufferGetHeight(image), 1440)
+        // The ball at sensor (160, 160) of 640x480 belongs at the upper right in portrait.
+        let ball = brightness(image, x: 0.6...0.73, y: 0.2...0.3)
+        let wall = brightness(image, x: 0.05...0.2, y: 0.5...0.6)
+        XCTAssertGreaterThan(ball, wall + 10)
+        XCTAssertGreaterThan(wall, 10)
+        XCTAssertLessThan(ball, 200, "dots must not merge into a solid shape")
+        XCTAssertEqual(brightness(image, x: 0...1, y: 0.9...1), 0, "no data must stay black")
+
+        style.colored = true
+        style.yaw = 0.5
+        try save(XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true), style: style)), "view_turned.png")
+    }
+
+    func testSceneShowsBothSides() throws {
+        let renderer = try XCTUnwrap(PointRenderer())
+        let frames = [try ball(wall: 2, isFront: false), try ball(wall: 1.5, isFront: true)]
+        let image = try XCTUnwrap(renderer.renderScene(frames, style: PointStyle()))
+        try save(image, "scene.png")
+        XCTAssertGreaterThan(brightness(image, x: 0...0.45, y: 0...1), 1)
+        XCTAssertGreaterThan(brightness(image, x: 0.55...1, y: 0...1), 1)
+    }
+
+    func testRecordingWritesReadableFiles() async throws {
+        let renderer = try XCTUnwrap(PointRenderer())
+        let frame = try ball(wall: 2, isFront: false)
+        let recorder = try ClipRecorder(rotation: [.lidar: 90], audioSettings: nil)
+        for i in 0..<30 {
+            let points = try XCTUnwrap(renderer.renderView(frame, style: PointStyle()))
+            recorder.addDepth(frame, points: points, meta: .init(intrinsics: frame.intrinsics, isAbsolute: true),
+                              from: .lidar, at: CMTime(value: CMTimeValue(300 + i), timescale: 30))
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        let error: Error? = await withCheckedContinuation { done in recorder.finish { done.resume(returning: $0) } }
+        XCTAssertNil(error)
+
+        let clip = try XCTUnwrap(ClipStore.all().first { $0.folder.lastPathComponent == recorder.folder.lastPathComponent })
+        XCTAssertEqual(clip.duration, 29.0 / 30, accuracy: 0.01)
+        let movie = try XCTUnwrap(clip.movies.first)
+        let track = try await AVURLAsset(url: movie).loadTracks(withMediaType: .video).first
+        let size = try await XCTUnwrap(track).load(.naturalSize)
+        XCTAssertEqual(size, CGSize(width: 1080, height: 1440))
+        for file in clip.files {
+            let target = folder.appendingPathComponent(file.lastPathComponent)
+            try? FileManager.default.removeItem(at: target)
+            try FileManager.default.copyItem(at: file, to: target)
+        }
+        try ClipStore.delete(clip)
+    }
+
+    func testRotationKeepsTheFrameInPlace() {
+        let transform = MovieWriter.transform(width: 1920, height: 1080, degrees: 90)
+        let box = CGRect(x: 0, y: 0, width: 1920, height: 1080).applying(transform)
+        XCTAssertEqual(box.minX, 0, accuracy: 0.001)
+        XCTAssertEqual(box.minY, 0, accuracy: 0.001)
+        XCTAssertEqual(box.width, 1080, accuracy: 0.001)
+        XCTAssertEqual(CGPoint.zero.applying(transform).x, 1080, accuracy: 0.001)
+    }
+}
