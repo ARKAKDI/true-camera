@@ -13,8 +13,13 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
-    timeout-minutes: 40
+    # GitHub sometimes runs out of Apple silicon Macs for a long time, so an Intel one tries as well.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - name: Generate the Xcode project
@@ -32,10 +37,19 @@ jobs:
           (cd out && zip -qry TrueCamera.ipa Payload)
       - uses: actions/upload-artifact@v4
         with:
-          name: TrueCamera-ipa
+          name: TrueCamera-ipa-${{ matrix.runner }}
           path: out/TrueCamera.ipa
           if-no-files-found: error
-      # Same job on purpose: a second macOS runner can wait in the queue for a long time.
+
+  test:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate the Xcode project
+        run: |
+          which xcodegen || brew install xcodegen
+          xcodegen generate
       - name: Test on the simulator
         timeout-minutes: 12
         run: |
@@ -58,7 +72,9 @@ jobs:
 
   # Keeps one "latest" release with the newest build that passed the tests.
   release:
-    needs: build
+    needs: [build, test]
+    # One of the two builds is enough.
+    if: ${{ !cancelled() && needs.test.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -73,4 +89,4 @@ jobs:
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest --prerelease --target "$GITHUB_SHA" --title "True Camera, последняя сборка" \
             --notes "TrueCamera.ipa ставится на iPhone по инструкции из README. Сборка ${GITHUB_SHA::7}." \
-            TrueCamera-ipa/TrueCamera.ipa test-pictures.zip
+            "$(ls TrueCamera-ipa-*/TrueCamera.ipa | head -1)" test-pictures.zip
