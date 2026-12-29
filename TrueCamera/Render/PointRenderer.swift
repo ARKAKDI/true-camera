@@ -17,6 +17,8 @@ struct PointStyle: Equatable, Codable {
     var contrast: Double = 0.6
     /// Dot size as a share of the gap between dots.
     var pointScale: Double = 0.75
+    /// Irregular dots for the front camera, in the manner of the Face ID projector.
+    var scattered = true
 
     func range(isFront: Bool) -> Double { isFront ? frontRange : range }
 
@@ -67,7 +69,8 @@ final class PointRenderer {
         var levels: (SIMD4<Float>, SIMD4<Float>)
         var contrast: Float
         var palette: UInt32
-        var padding: (UInt32, UInt32) = (0, 0)
+        var scattered: UInt32
+        var padding: UInt32 = 0
     }
 
     private struct LineVertex {
@@ -206,7 +209,8 @@ final class PointRenderer {
                 focalPixels: focalPixels, maxZ: maxZ,
                 pointScale: Float(style.pointScale), relief: Float(style.relief),
                 levels: (levels.lowHalf, levels.highHalf), contrast: Float(style.contrast),
-                palette: style.colored ? (frame.isFront ? 2 : 1) : 0)
+                palette: style.colored ? (frame.isFront ? 2 : 1) : 0,
+                scattered: style.scattered && frame.isFront ? 1 : 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<CloudUniforms>.stride, index: 0)
             encoder.setVertexTexture(sourceTexture, index: 0)
             encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: long * short)

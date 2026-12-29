@@ -8,6 +8,9 @@ struct SettingsScreen: View {
             Form {
                 Section("Точки") {
                     Toggle("Цвет по расстоянию", isOn: $capture.style.colored)
+                    if capture.mode != .lidar {
+                        Toggle("Узор как у Face ID", isOn: $capture.style.scattered)
+                    }
                     if capture.mode == .both {
                         Toggle("Плавный поворот 3D-сцены", isOn: $capture.style.sway)
                     }

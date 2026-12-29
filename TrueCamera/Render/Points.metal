@@ -14,7 +14,8 @@ struct CloudUniforms {
     float4 levels[2];    // 8 rising distances that split the view into equal shares of points
     float contrast;      // 0 = colour follows distance evenly, 1 = every colour covers an equal share
     uint palette;        // 0 = white, 1 = cold (rear), 2 = warm (front)
-    uint padding[2];
+    uint scattered;      // 1 = irregular dots like those of the Face ID projector
+    uint padding;
 };
 
 struct LineVertex {
@@ -104,7 +105,15 @@ vertex PointOut pointVertex(uint id [[vertex_id]],
     out.color = float3(0);
 
     float2 cell = float2(id % u.grid.x, id / u.grid.x);
-    float2 pixel = (cell + 0.5) / float2(u.grid) * u.depthSize;
+    float2 offset = 0.5;
+    if (u.scattered == 1) {
+        // Fixed for every dot, so that the pattern does not flicker.
+        uint2 seed = uint2(cell) * uint2(1597334677u, 3812015801u);
+        uint hash = (seed.x ^ seed.y) * 1597334677u;
+        hash ^= hash >> 15;
+        offset = 0.05 + 0.9 * float2(hash & 0xffffu, hash >> 16) / 65535.0;
+    }
+    float2 pixel = (cell + offset) / float2(u.grid) * u.depthSize;
     float z = depth.read(uint2(pixel)).r;
     if (isMissing(z) || z > u.maxZ) { return out; }
 

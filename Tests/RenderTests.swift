@@ -77,8 +77,9 @@ final class RenderTests: XCTestCase {
         let shaded = brightness(image, x: 0.77...0.83, y: 0.33...0.37)
         XCTAssertGreaterThan(lit, shaded * 1.5)
 
-        style.colored = true
         style.frontRange = 1.2
+        try save(XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true), style: style)), "view_faceid.png")
+        style.colored = true
         try save(XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true), style: style)), "view_front.png")
         style.yaw = 0.5
         try save(XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true), style: style)), "view_turned.png")
