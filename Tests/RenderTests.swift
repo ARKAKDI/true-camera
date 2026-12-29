@@ -11,7 +11,7 @@ final class RenderTests: XCTestCase {
 
     /// A ball 0.6 m away in front of a wall, off-centre so that a wrong turn or flip is visible.
     /// Sensor space is landscape; +x there is down in portrait and +y is left.
-    private func ball(wall: Float, isFront: Bool) throws -> DepthFrame {
+    private func ball(wall: Float, isFront: Bool, noise: Float = 0, centerY: Int = 160) throws -> DepthFrame {
         let width = 640, height = 480
         var buffer: CVPixelBuffer?
         CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_DepthFloat16, [
@@ -24,10 +24,11 @@ final class RenderTests: XCTestCase {
         for y in 0..<height {
             let row = (base + y * CVPixelBufferGetBytesPerRow(depth)).assumingMemoryBound(to: Float16.self)
             for x in 0..<width {
-                let dx = Float(x - 160) / 120, dy = Float(y - 160) / 120
+                let dx = Float(x - 160) / 120, dy = Float(y - centerY) / 120
                 let r = dx * dx + dy * dy
                 // Right quarter of the sensor (bottom of the portrait frame) has no data.
-                row[x] = x > 560 ? .nan : r < 1 ? Float16(0.6 - 0.12 * (1 - r).squareRoot()) : Float16(wall)
+                let z = r < 1 ? 0.6 - 0.12 * (1 - r).squareRoot() : wall
+                row[x] = x > 560 ? .nan : Float16(z + (noise > 0 ? .random(in: -noise...noise) : 0))
             }
         }
         CVPixelBufferUnlockBaseAddress(depth, [])
@@ -85,6 +86,49 @@ final class RenderTests: XCTestCase {
         // The turning point follows the subject over about a second.
         for _ in 0..<60 { _ = try renderer.renderView(ball(wall: 2, isFront: true), style: style) }
         try save(XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true), style: style)), "view_turned.png")
+    }
+
+    /// Mean brightness change between consecutive frames of a still scene with sensor noise.
+    private func flicker(smoothing: Double) throws -> Double {
+        let renderer = try XCTUnwrap(PointRenderer())
+        var style = PointStyle()
+        style.smoothing = smoothing
+        var last: [UInt8] = []
+        var sum = 0.0, count = 0.0
+        for frame in 0..<14 {
+            let image = try XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true, noise: 0.002), style: style))
+            CVPixelBufferLockBaseAddress(image, .readOnly)
+            let base = CVPixelBufferGetBaseAddress(image)!.assumingMemoryBound(to: UInt8.self)
+            let rowBytes = CVPixelBufferGetBytesPerRow(image)
+            // The ball only, green channel.
+            var now: [UInt8] = []
+            for y in stride(from: 200, to: 520, by: 3) {
+                for x in stride(from: 560, to: 880, by: 3) { now.append(base[y * rowBytes + x * 4 + 1]) }
+            }
+            CVPixelBufferUnlockBaseAddress(image, .readOnly)
+            if frame > 6 {
+                for (a, b) in zip(last, now) { sum += abs(Double(a) - Double(b)) }
+                count += Double(now.count)
+            }
+            last = now
+            if frame == 13 { try save(image, "noise_smoothing_\(Int(smoothing * 100)).png") }
+        }
+        return sum / count
+    }
+
+    func testSmoothingStopsFlicker() throws {
+        let raw = try flicker(smoothing: 0), smooth = try flicker(smoothing: PointStyle().smoothing)
+        print("flicker raw \(raw), smooth \(smooth)")
+        XCTAssertLessThan(smooth, raw / 3)
+    }
+
+    func testMotionLeavesNoTrail() throws {
+        let renderer = try XCTUnwrap(PointRenderer())
+        for _ in 0..<10 { _ = try renderer.renderView(ball(wall: 2, isFront: true), style: PointStyle()) }
+        // The ball jumps from the right of the portrait frame to the left; its old place is now beyond the range.
+        let image = try XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true, centerY: 420), style: PointStyle()))
+        XCTAssertEqual(brightness(image, x: 0.6...0.73, y: 0.2...0.3), 0)
+        XCTAssertGreaterThan(brightness(image, x: 0.1...0.2, y: 0.2...0.3), 10)
     }
 
     func testCameraPreviewIsUpright() throws {

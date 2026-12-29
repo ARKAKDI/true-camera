@@ -14,6 +14,8 @@ struct SettingsScreen: View {
                     if capture.mode == .both {
                         Toggle("Плавный поворот 3D-сцены", isOn: $capture.style.sway)
                     }
+                    slider("Сглаживание", value: $capture.style.smoothing, in: 0...1, step: 0.1,
+                           text: capture.style.smoothing.formatted(.percent.precision(.fractionLength(0))))
                     slider("Рельеф (свет и тень)", value: $capture.style.relief, in: 0...1, step: 0.1,
                            text: capture.style.relief.formatted(.percent.precision(.fractionLength(0))))
                     if capture.style.colored {

@@ -26,6 +26,7 @@ struct LineVertex {
 struct PointOut {
     float4 position [[position]];
     float size [[point_size]];
+    float diameter [[flat]];
     float3 color;
 };
 
@@ -49,6 +50,48 @@ static float3 paletteColor(uint palette, float t) {
 // Fast math may drop isfinite(), so look at the bits.
 static bool isMissing(float z) {
     return (as_type<uint>(z) & 0x7f800000u) == 0x7f800000u || z < 0.05;
+}
+
+struct FilterUniforms {
+    float strength;   // 0...1
+    float hasHistory; // 0 on the first frame
+};
+
+/// Steadies a depth map for display: evens out neighbours on one surface, then blends with the last frame
+/// where the surface has not moved. Output is (metres, frames since the sensor last saw this pixel).
+kernel void filterDepth(texture2d<float, access::read> source [[texture(0)]],
+                        texture2d<float, access::read> history [[texture(1)]],
+                        texture2d<float, access::write> result [[texture(2)]],
+                        constant FilterUniforms &u [[buffer(0)]],
+                        uint2 at [[thread_position_in_grid]]) {
+    float z = source.read(at).r;
+    float2 last = u.hasHistory > 0 ? history.read(at).rg : float2(0);
+    bool wasSeen = last.r > 0.05;
+    if (isMissing(z)) {
+        // Single pixels drop out and return all the time. Bridge short gaps only, or motion leaves trails.
+        bool bridge = wasSeen && last.g < u.strength * 4;
+        result.write(bridge ? float4(last.r, last.g + 1, 0, 0) : float4(0), at);
+        return;
+    }
+    int2 edge = int2(source.get_width(), source.get_height()) - 1;
+    float sum = 0, total = 0;
+    for (int y = -2; y <= 2; y++) {
+        for (int x = -2; x <= 2; x++) {
+            float n = source.read(uint2(clamp(int2(at) + int2(x, y), int2(0), edge))).r;
+            if (isMissing(n)) { continue; }
+            float difference = (n - z) / (z * 0.025);
+            float weight = max(1 - difference * difference, 0.0) * exp(-float(x * x + y * y) / 5);
+            sum += n * weight;
+            total += weight;
+        }
+    }
+    z = mix(z, sum / total, u.strength);
+    if (wasSeen) {
+        // Millimetres are noise, centimetres are motion.
+        float still = 1 - smoothstep(0.004, 0.02, abs(z - last.r));
+        z = mix(z, last.r, u.strength * 0.85 * still);
+    }
+    result.write(float4(z, 0, 0, 0), at);
 }
 
 /// Mean depth of 3x3 pixels on the same surface as `center`. Evens out sensor noise for the lighting.
@@ -83,7 +126,7 @@ static float paletteShare(float z, constant CloudUniforms &u) {
 
 /// Light from the upper left. Without it a face is one flat patch of colour.
 static float lighting(texture2d<float, access::read> depth, float2 pixel, float z, constant CloudUniforms &u) {
-    int step = max(2, int(u.depthSize.y / 160));
+    int step = max(2, int(u.depthSize.y / 110));
     int2 at = int2(pixel);
     float3 p[4];
     int2 offsets[4] = { int2(step, 0), int2(-step, 0), int2(0, step), int2(0, -step) };
@@ -102,6 +145,7 @@ vertex PointOut pointVertex(uint id [[vertex_id]],
     PointOut out;
     out.position = float4(2, 2, 2, 1);
     out.size = 0;
+    out.diameter = 1;
     out.color = float3(0);
 
     float2 cell = float2(id % u.grid.x, id / u.grid.x);
@@ -124,14 +168,17 @@ vertex PointOut pointVertex(uint id [[vertex_id]],
     float gap = z / u.intrinsics.y * u.depthSize.y / float(u.grid.y);
     out.position = clip;
     out.size = clamp(gap * u.focalPixels / clip.w * u.pointScale, 1.5, 40.0);
+    out.diameter = out.size;
     out.color = paletteColor(u.palette, paletteShare(z, u));
     out.color = saturate(out.color * mix(1.0, lighting(depth, pixel, z, u), u.relief));
     return out;
 }
 
 fragment float4 pointFragment(PointOut in [[stage_in]], float2 at [[point_coord]]) {
-    if (length(at - 0.5) > 0.5) { discard_fragment(); }
-    return float4(in.color, 1);
+    // Soft rims, one pixel wide, keep small dots from twinkling.
+    float alpha = saturate((0.5 - length(at - 0.5)) * in.diameter + 0.5);
+    if (alpha < 0.05) { discard_fragment(); }
+    return float4(in.color, alpha);
 }
 
 struct LineOut {

@@ -19,6 +19,8 @@ struct PointStyle: Equatable, Codable {
     var pointScale: Double = 0.75
     /// Irregular dots for the front camera, in the manner of the Face ID projector.
     var scattered = true
+    /// Steadiness of the picture, 0...1. Files with raw depth are not affected.
+    var smoothing: Double = 0.8
 
     func range(isFront: Bool) -> Double { isFront ? frontRange : range }
 
@@ -78,6 +80,13 @@ final class PointRenderer {
         var color: SIMD4<Float>
     }
 
+    /// Filtered depth of one camera. The two textures swap roles every frame.
+    private struct History {
+        var current: MTLTexture
+        var previous: MTLTexture
+        var isEmpty = true
+    }
+
     static let sceneSize = (width: 1920, height: 1080)
     private static let near: Float = 0.05
     private static let far: Float = 40
@@ -86,10 +95,12 @@ final class PointRenderer {
     private let queue: MTLCommandQueue
     private let pointPipeline: MTLRenderPipelineState
     private let linePipeline: MTLRenderPipelineState
+    private let filterPipeline: MTLComputePipelineState
     private let depthState: MTLDepthStencilState
     private let textureCache: CVMetalTextureCache
     private var pool: CVPixelBufferPool?
     private var zBuffer: MTLTexture?
+    private var history: [Bool: History] = [:]
     private var pivot: Float = 0
     /// Smoothed distances that split the view into equal shares, by camera, for the palette.
     private var levels: [Bool: SIMD8<Float>] = [:]
@@ -105,6 +116,12 @@ final class PointRenderer {
             descriptor.fragmentFunction = library.makeFunction(name: fragment)
             descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
             descriptor.depthAttachmentPixelFormat = .depth32Float
+            let color = descriptor.colorAttachments[0]!
+            color.isBlendingEnabled = true
+            color.sourceRGBBlendFactor = .sourceAlpha
+            color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            color.sourceAlphaBlendFactor = .one
+            color.destinationAlphaBlendFactor = .one
             return try? device.makeRenderPipelineState(descriptor: descriptor)
         }
 
@@ -115,12 +132,15 @@ final class PointRenderer {
         CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
         guard let points = pipeline("pointVertex", "pointFragment"),
               let lines = pipeline("lineVertex", "lineFragment"),
+              let filterFunction = library.makeFunction(name: "filterDepth"),
+              let filter = try? device.makeComputePipelineState(function: filterFunction),
               let depthState = device.makeDepthStencilState(descriptor: depthDescriptor),
               let cache else { return nil }
         self.device = device
         self.queue = queue
         self.pointPipeline = points
         self.linePipeline = lines
+        self.filterPipeline = filter
         self.depthState = depthState
         self.textureCache = cache
     }
@@ -179,6 +199,17 @@ final class PointRenderer {
               let zBuffer = makeZBuffer(width: size.width, height: size.height),
               let commands = queue.makeCommandBuffer() else { return nil }
 
+        var sources: [CVMetalTexture] = []
+        var filtered: [MTLTexture?] = []
+        for (frame, _) in clouds {
+            guard let source = texture(frame.depth, format: .r16Float) else {
+                filtered.append(nil)
+                continue
+            }
+            sources.append(source)
+            filtered.append(filter(source, isFront: frame.isFront, strength: Float(style.smoothing), commands: commands))
+        }
+
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = targetTexture
         pass.colorAttachments[0].loadAction = .clear
@@ -191,12 +222,9 @@ final class PointRenderer {
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return nil }
         encoder.setDepthStencilState(depthState)
 
-        var sources: [CVMetalTexture] = []
         encoder.setRenderPipelineState(pointPipeline)
-        for (frame, transform) in clouds {
-            guard let source = texture(frame.depth, format: .r16Float),
-                  let sourceTexture = CVMetalTextureGetTexture(source) else { continue }
-            sources.append(source)
+        for ((frame, transform), depth) in zip(clouds, filtered) {
+            guard let depth else { continue }
             let short = min(max(Int(style.density), 20), frame.height)
             let long = short * frame.width / frame.height
             let maxZ = Float(style.range(isFront: frame.isFront))
@@ -212,7 +240,7 @@ final class PointRenderer {
                 palette: style.colored ? (frame.isFront ? 2 : 1) : 0,
                 scattered: style.scattered && frame.isFront ? 1 : 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<CloudUniforms>.stride, index: 0)
-            encoder.setVertexTexture(sourceTexture, index: 0)
+            encoder.setVertexTexture(depth, index: 0)
             encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: long * short)
         }
         if !lines.isEmpty {
@@ -297,7 +325,7 @@ final class PointRenderer {
             let level = samples[Int(Double(samples.count - 1) * share)]
             target[i] = i == 0 ? level : max(level, target[i - 1] + 0.02)
         }
-        let result = levels[frame.isFront].map { $0 + (target - $0) * 0.1 } ?? target
+        let result = levels[frame.isFront].map { $0 + (target - $0) * 0.05 } ?? target
         levels[frame.isFront] = result
         return result
     }
@@ -325,6 +353,37 @@ final class PointRenderer {
     }
 
     // MARK: Buffers
+
+    private func filter(_ source: CVMetalTexture, isFront: Bool, strength: Float, commands: MTLCommandBuffer) -> MTLTexture? {
+        guard let input = CVMetalTextureGetTexture(source) else { return nil }
+        var pair: History
+        if let known = history[isFront], known.current.width == input.width, known.current.height == input.height {
+            pair = known
+        } else {
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rg16Float, width: input.width, height: input.height, mipmapped: false)
+            descriptor.usage = [.shaderRead, .shaderWrite]
+            descriptor.storageMode = .private
+            guard let first = device.makeTexture(descriptor: descriptor),
+                  let second = device.makeTexture(descriptor: descriptor) else { return nil }
+            pair = History(current: first, previous: second)
+        }
+        swap(&pair.current, &pair.previous)
+        guard let encoder = commands.makeComputeCommandEncoder() else { return nil }
+        var uniforms = SIMD2<Float>(strength, pair.isEmpty ? 0 : 1)
+        encoder.setComputePipelineState(filterPipeline)
+        encoder.setTexture(input, index: 0)
+        encoder.setTexture(pair.previous, index: 1)
+        encoder.setTexture(pair.current, index: 2)
+        encoder.setBytes(&uniforms, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+        let side = filterPipeline.threadExecutionWidth
+        encoder.dispatchThreads(MTLSize(width: input.width, height: input.height, depth: 1),
+                                threadsPerThreadgroup: MTLSize(width: side, height: 8, depth: 1))
+        encoder.endEncoding()
+        pair.isEmpty = false
+        history[isFront] = pair
+        return pair.current
+    }
 
     private func texture(_ buffer: CVPixelBuffer, format: MTLPixelFormat) -> CVMetalTexture? {
         var texture: CVMetalTexture?
