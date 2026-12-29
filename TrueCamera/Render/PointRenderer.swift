@@ -149,14 +149,19 @@ final class PointRenderer {
         let focal: Float = 1.6  // in half-heights
         let projection = Self.projection(focalX: focal * Float(size.height) / Float(size.width), focalY: focal,
                                          centerX: 0, centerY: 0)
+        // Frame what is really there: a face at arm's length would be a speck at the full LiDAR range.
+        let rearDepth = levels[false]?[7] ?? Float(style.range)
+        let frontDepth = levels[true]?[7] ?? Float(style.frontRange)
+        let length = rearDepth + frontDepth
         let view = projection
-            * Self.translation(0, 0, Float(style.range) * 1.1)
+            * Self.translation(0, 0, max(length * 0.55, 0.6))
             * Self.rotationX(style.pitch - 0.35) * Self.rotationY(style.yaw + .pi / 2)
+            * Self.translation(0, 0, (frontDepth - rearDepth) / 2)
         let front = Self.rotationY(.pi)  // the front camera looks the opposite way
         var lines: [LineVertex] = []
         for frame in frames {
             lines += Self.outline(of: frame, model: frame.isFront ? front : matrix_identity_float4x4,
-                                  length: Float(style.range) * 0.12)
+                                  length: length * 0.1)
         }
         return draw(frames.map { ($0, $0.isFront ? view * front : view) }, lines: lines, linesTransform: view,
                     focalPixels: focal * Float(size.height) / 2, size: size, style: style)

@@ -109,7 +109,9 @@ final class RenderTests: XCTestCase {
 
     func testSceneShowsBothSides() throws {
         let renderer = try XCTUnwrap(PointRenderer())
-        let frames = [try ball(wall: 2, isFront: false), try ball(wall: 1.5, isFront: true)]
+        let frames = [try ball(wall: 2, isFront: false), try ball(wall: 1, isFront: true)]
+        // The first frame measures the distances, the second one is framed by them.
+        _ = renderer.renderScene(frames, style: PointStyle())
         let image = try XCTUnwrap(renderer.renderScene(frames, style: PointStyle()))
         try save(image, "scene.png")
         XCTAssertGreaterThan(brightness(image, x: 0...0.45, y: 0...1), 1)
