@@ -64,11 +64,11 @@ final class RenderTests: XCTestCase {
         XCTAssertEqual(CVPixelBufferGetWidth(image), 1080)
         XCTAssertEqual(CVPixelBufferGetHeight(image), 1440)
         // The ball at sensor (160, 160) of 640x480 belongs at the upper right in portrait.
-        let ball = brightness(image, x: 0.6...0.73, y: 0.2...0.3)
-        let wall = brightness(image, x: 0.05...0.2, y: 0.5...0.6)
-        XCTAssertGreaterThan(ball, wall + 10)
-        XCTAssertGreaterThan(wall, 10)
-        XCTAssertLessThan(ball, 200, "dots must not merge into a solid shape")
+        let ballLight = brightness(image, x: 0.6...0.73, y: 0.2...0.3)
+        let wallLight = brightness(image, x: 0.05...0.2, y: 0.5...0.6)
+        XCTAssertGreaterThan(ballLight, wallLight + 10)
+        XCTAssertGreaterThan(wallLight, 10)
+        XCTAssertLessThan(ballLight, 200, "dots must not merge into a solid shape")
         XCTAssertEqual(brightness(image, x: 0...1, y: 0.9...1), 0, "no data must stay black")
 
         style.colored = true
