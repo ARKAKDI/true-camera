@@ -10,8 +10,15 @@ final class RawDepthWriter {
     private let handle: FileHandle
     private let queue = DispatchQueue(label: "truecamera.rawdepth", qos: .utility)
     private let slots = DispatchSemaphore(value: 45)
-    private var error: Error?
+    private let lock = NSLock()
+    private var failure: Error?
+    private(set) var frames = 0
     private(set) var droppedFrames = 0
+
+    private var error: Error? {
+        get { lock.withLock { failure } }
+        set { lock.withLock { failure = newValue } }
+    }
 
     init(url: URL, width: Int, height: Int) throws {
         FileManager.default.createFile(atPath: url.path, contents: nil)
@@ -23,12 +30,15 @@ final class RawDepthWriter {
     }
 
     /// `depth` must be kCVPixelFormatType_DepthFloat16 and of the size given at creation.
-    func append(_ depth: CVPixelBuffer, seconds: Double) {
+    /// Throws once the file can no longer be written.
+    func append(_ depth: CVPixelBuffer, seconds: Double) throws {
+        if let error { throw error }
         // Drop frames rather than run out of memory when the disk cannot keep up.
         guard slots.wait(timeout: .now()) == .success else {
             droppedFrames += 1
             return
         }
+        frames += 1
         let pixels = Self.packed(depth)
         queue.async { [self] in
             defer { slots.signal() }

@@ -13,7 +13,6 @@ final class ClipRecorder {
         var raw: RawDepthWriter?
         var meta: FrameMeta?
         var depthSize = (width: 0, height: 0)
-        var depthFrames = 0
     }
 
     let folder: URL
@@ -41,7 +40,7 @@ final class ClipRecorder {
                 files.color = try movie("\(kind.fileName)_color", pixels, rotation: rotation[kind] ?? 90,
                                         bitRate: 16_000_000, at: time, audio: audioSettings)
             }
-            files.color?.append(pixels, at: time)
+            try files.color?.append(pixels, at: time)
         }
     }
 
@@ -56,15 +55,14 @@ final class ClipRecorder {
                 files.depthSize = (frame.width, frame.height)
                 files.meta = meta
             }
-            files.raw?.append(frame.depth, seconds: (time - start).seconds)
-            files.depthFrames += 1
+            try files.raw?.append(frame.depth, seconds: (time - start).seconds)
             guard let points else { return }
             if files.points == nil {
                 // The dots are drawn upright for portrait already.
                 files.points = try movie("\(kind.fileName)_points", points, rotation: (rotation[kind] ?? 90) - 90,
                                          bitRate: 24_000_000, at: time)
             }
-            files.points?.append(points, at: time)
+            try files.points?.append(points, at: time)
         }
     }
 
@@ -73,7 +71,7 @@ final class ClipRecorder {
             if scene == nil {
                 scene = try movie("scene_points", pixels, rotation: 0, bitRate: 24_000_000, at: time)
             }
-            scene?.append(pixels, at: time)
+            try scene?.append(pixels, at: time)
         }
     }
 
@@ -129,7 +127,7 @@ final class ClipRecorder {
             return SensorInfo(sensor: kind.fileName, depthWidth: files.depthSize.width,
                               depthHeight: files.depthSize.height, intrinsics: meta.intrinsics,
                               depthIsAbsolute: meta.isAbsolute, colorFrames: files.color?.frames ?? 0,
-                              depthFrames: files.depthFrames, droppedFrames: dropped)
+                              depthFrames: files.raw?.frames ?? 0, droppedFrames: dropped)
         }
         return ClipInfo(date: date, duration: start.map { (last - $0).seconds } ?? 0, sensors: sensorInfo)
     }

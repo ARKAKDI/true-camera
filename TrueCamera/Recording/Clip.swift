@@ -46,8 +46,14 @@ enum ClipStore {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        let folder = root.appendingPathComponent(formatter.string(from: date), isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let name = formatter.string(from: date)
+        var folder = root.appendingPathComponent(name, isDirectory: true)
+        var number = 2
+        while FileManager.default.fileExists(atPath: folder.path) {
+            folder = root.appendingPathComponent("\(name)-\(number)", isDirectory: true)
+            number += 1
+        }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         return folder
     }
 

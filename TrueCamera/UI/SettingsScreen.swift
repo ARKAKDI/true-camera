@@ -11,7 +11,7 @@ struct SettingsScreen: View {
                     if capture.mode == .both {
                         Toggle("Плавный поворот 3D-сцены", isOn: $capture.style.sway)
                     }
-                    slider("Плотность", value: $capture.style.density, in: 60...240, step: 10,
+                    slider("Точек по ширине кадра", value: $capture.style.density, in: 60...240, step: 10,
                            text: "\(Int(capture.style.density))")
                     slider("Дальность", value: $capture.style.range, in: 0.5...5, step: 0.5,
                            text: "\(capture.style.range.formatted()) м")

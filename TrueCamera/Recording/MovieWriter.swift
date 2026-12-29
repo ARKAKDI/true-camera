@@ -15,7 +15,8 @@ final class MovieWriter {
         self.startTime = startTime
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         // Keeps the file readable if the app is killed while recording.
-        writer.movieFragmentInterval = CMTime(value: 5, timescale: 1)
+        writer.initialMovieFragmentInterval = CMTime(value: 1, timescale: 1)
+        writer.movieFragmentInterval = CMTime(value: 2, timescale: 1)
         video = AVAssetWriterInput(mediaType: .video, outputSettings: [
             AVVideoCodecKey: AVVideoCodecType.hevc,
             AVVideoWidthKey: width,
@@ -50,7 +51,9 @@ final class MovieWriter {
         return rotation.concatenating(CGAffineTransform(translationX: -box.minX, y: -box.minY))
     }
 
-    func append(_ pixels: CVPixelBuffer, at time: CMTime) {
+    /// Throws once the file can no longer be written.
+    func append(_ pixels: CVPixelBuffer, at time: CMTime) throws {
+        if writer.status == .failed { throw writer.error ?? CocoaError(.fileWriteUnknown) }
         guard writer.status == .writing, time >= startTime else { return }
         if video.isReadyForMoreMediaData, adaptor.append(pixels, withPresentationTime: time) {
             frames += 1

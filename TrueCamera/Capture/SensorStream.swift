@@ -24,8 +24,15 @@ final class SensorStream: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         let video: AVCaptureDevice.Format
         let depth: AVCaptureDevice.Format
 
-        var videoWidth: Int { Int(video.formatDescription.dimensions.width) }
-        var depthWidth: Int { Int(depth.formatDescription.dimensions.width) }
+        /// Areas, because a cropped 16:9 map is as wide as the full 4:3 one.
+        var rank: (Int, Int, Int) {
+            func area(_ format: AVCaptureDevice.Format) -> Int {
+                let size = format.formatDescription.dimensions
+                return Int(size.width) * Int(size.height)
+            }
+            let isFloat16 = depth.formatDescription.mediaSubType.rawValue == kCVPixelFormatType_DepthFloat16
+            return (area(depth), area(video), isFloat16 ? 1 : 0)
+        }
     }
 
     static let frameRate = 30.0
@@ -38,6 +45,12 @@ final class SensorStream: NSObject, AVCaptureDataOutputSynchronizerDelegate {
     /// Both are called on the queue given to `attach`.
     var onColor: ((SensorStream, CVPixelBuffer, CMTime) -> Void)?
     var onDepth: ((SensorStream, DepthFrame, ClipRecorder.FrameMeta, CMTime) -> Void)?
+
+    /// Clockwise turn that AVFoundation already applies to the buffers. Not zero on iPhones whose front
+    /// sensor is mounted upright (17 series): there the system turns frames to the usual landscape.
+    private(set) var bufferAngle: CGFloat = 0
+    /// Sizes and angles seen on the device, for the diagnostics screen. Data queue only.
+    private(set) var frameReport: String?
 
     private let videoOutput = AVCaptureVideoDataOutput()
     private let depthOutput = AVCaptureDepthDataOutput()
@@ -57,7 +70,7 @@ final class SensorStream: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         self.renderer = renderer
     }
 
-    /// The most detailed depth first, then the largest video within `maxWidth`.
+    /// The most detailed depth first, then the largest video within `maxWidth`, then the cheapest depth type.
     static func bestFormat(_ device: AVCaptureDevice, multiCam: Bool, maxWidth: Int) -> Format? {
         func supportsRate(_ format: AVCaptureDevice.Format) -> Bool {
             format.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= frameRate && $0.maxFrameRate >= frameRate }
@@ -72,8 +85,7 @@ final class SensorStream: NSObject, AVCaptureDataOutputSynchronizerDelegate {
             for depth in video.supportedDepthDataFormats where supportsRate(depth) {
                 guard depthTypes.contains(depth.formatDescription.mediaSubType.rawValue) else { continue }
                 let candidate = Format(video: video, depth: depth)
-                if let current = best,
-                   (current.depthWidth, current.videoWidth) >= (candidate.depthWidth, candidate.videoWidth) { continue }
+                if let current = best, current.rank >= candidate.rank { continue }
                 best = candidate
             }
         }
@@ -93,6 +105,8 @@ final class SensorStream: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         let input = try AVCaptureDeviceInput(device: device)
         guard session.canAddInput(input) else { throw CaptureError("Не удалось подключить камеру.") }
         session.addInputWithNoConnections(input)
+        // Otherwise the shared hardware budget is charged for the format's top frame rate.
+        if session is AVCaptureMultiCamSession { input.videoMinFrameDurationOverride = duration }
 
         videoOutput.videoSettings = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
@@ -113,6 +127,12 @@ final class SensorStream: NSObject, AVCaptureDataOutputSynchronizerDelegate {
                 throw CaptureError("Эти камеры не работают вместе на этом iPhone.")
             }
             session.addConnection(connection)
+            // Video comes first in this loop; depth has to arrive turned the same way.
+            if type == .video {
+                bufferAngle = connection.videoRotationAngle
+            } else if connection.isVideoRotationAngleSupported(bufferAngle) {
+                connection.videoRotationAngle = bufferAngle
+            }
             // Files hold what the lens saw. Only the on-screen preview is mirrored.
             if connection.isVideoMirroringSupported {
                 connection.automaticallyAdjustsVideoMirroring = false
@@ -136,6 +156,12 @@ final class SensorStream: NSObject, AVCaptureDataOutputSynchronizerDelegate {
             let data = synced.depthData.depthDataType == kCVPixelFormatType_DepthFloat16
                 ? synced.depthData : synced.depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat16)
             let map = data.depthDataMap
+            if frameReport == nil {
+                let reference = data.cameraCalibrationData?.intrinsicMatrixReferenceDimensions ?? .zero
+                let angle = depthOutput.connection(with: .depthData)?.videoRotationAngle ?? -1
+                frameReport = "\(kind.fileName): кадр глубины \(CVPixelBufferGetWidth(map))×\(CVPixelBufferGetHeight(map)), "
+                    + "калибровка \(Int(reference.width))×\(Int(reference.height)), углы \(Int(bufferAngle))/\(Int(angle))"
+            }
             let intrinsics = Self.intrinsics(data, width: CVPixelBufferGetWidth(map), height: CVPixelBufferGetHeight(map))
             onDepth?(self, DepthFrame(depth: map, intrinsics: intrinsics, isFront: kind == .trueDepth),
                      .init(intrinsics: intrinsics, isAbsolute: data.depthDataAccuracy == .absolute), synced.timestamp)
@@ -146,6 +172,12 @@ final class SensorStream: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         guard let calibration = data.cameraCalibrationData else { return .fallback(width: width, height: height) }
         let m = calibration.intrinsicMatrix
         let reference = calibration.intrinsicMatrixReferenceDimensions
+        if (reference.width > reference.height) != (width > height) {
+            // Calibration of an upright sensor, for a map that was turned 270 degrees clockwise.
+            let sx = Float(width) / Float(reference.height), sy = Float(height) / Float(reference.width)
+            return DepthIntrinsics(fx: m.columns.1.y * sx, fy: m.columns.0.x * sy,
+                                   cx: m.columns.2.y * sx, cy: (Float(reference.width) - m.columns.2.x) * sy)
+        }
         let sx = Float(width) / Float(reference.width), sy = Float(height) / Float(reference.height)
         return DepthIntrinsics(fx: m.columns.0.x * sx, fy: m.columns.1.y * sy,
                                cx: m.columns.2.x * sx, cy: m.columns.2.y * sy)

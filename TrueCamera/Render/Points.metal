@@ -52,7 +52,9 @@ vertex PointOut pointVertex(uint id [[vertex_id]],
     float2 cell = float2(id % u.grid.x, id / u.grid.x);
     float2 pixel = (cell + 0.5) / float2(u.grid) * u.depthSize;
     float z = depth.read(uint2(pixel)).r;
-    if (!isfinite(z) || z < 0.05 || z > u.farZ) { return out; }
+    // Fast math may drop isfinite(), so look at the bits.
+    bool isInvalid = (as_type<uint>(z) & 0x7f800000u) == 0x7f800000u;
+    if (isInvalid || z < 0.05 || z > u.farZ) { return out; }
 
     // The sensor is landscape; turn it 90 degrees clockwise into portrait space.
     float sensorX = (pixel.x - u.intrinsics.z) / u.intrinsics.x * z;

@@ -59,7 +59,7 @@ struct ClipScreen: View {
             }
             .pickerStyle(.menu)
             HStack(spacing: 24) {
-                Button("Сохранить в Фото", systemImage: "photo.badge.plus", action: saveToPhotos)
+                Button("Сохранить всё в Фото", systemImage: "photo.badge.plus", action: saveToPhotos)
                 ShareLink(items: clip.files) { Label("Отправить всё", systemImage: "square.and.arrow.up") }
             }
             .padding(.bottom)
@@ -101,12 +101,16 @@ struct ClipScreen: View {
                 DispatchQueue.main.async { result = "Нет доступа к Фото. Включите его в Настройках iPhone." }
                 return
             }
-            PHPhotoLibrary.shared().performChanges {
-                for url in movies { PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url) }
-            } completionHandler: { _, error in
-                DispatchQueue.main.async {
-                    result = error.map { "Не удалось сохранить: \($0.localizedDescription)" } ?? "Видео сохранены: \(movies.count)."
+            // One by one, so that a damaged file does not hold back the others.
+            Task { @MainActor in
+                var saved = 0
+                for url in movies {
+                    let done: Void? = try? await PHPhotoLibrary.shared().performChanges {
+                        PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                    }
+                    if done != nil { saved += 1 }
                 }
+                result = "Сохранено видео: \(saved) из \(movies.count)."
             }
         }
     }

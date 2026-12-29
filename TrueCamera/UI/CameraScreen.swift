@@ -12,7 +12,7 @@ struct CameraScreen: View {
             status
             previews
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay { if !capture.isReady { ProgressView() } }
+                .overlay { if !capture.isReady, capture.message == nil { ProgressView() } }
             if capture.modes.count > 1 {
                 Picker("Режим", selection: Binding(get: { capture.mode }, set: { capture.select($0) })) {
                     ForEach(capture.modes) { Text($0.title).tag($0) }
@@ -34,6 +34,12 @@ struct CameraScreen: View {
         }
         .sheet(isPresented: $showsLibrary) { LibraryScreen() }
         .sheet(isPresented: $showsSettings) { SettingsScreen().presentationDetents([.medium, .large]) }
+        .onChange(of: capture.message) { _, message in
+            // The alert cannot appear over an open sheet.
+            guard message != nil else { return }
+            showsLibrary = false
+            showsSettings = false
+        }
         .alert("True Camera", isPresented: Binding(get: { capture.message != nil }, set: { if !$0 { capture.message = nil } })) {
             Button("Понятно", role: .cancel) {}
         } message: {
@@ -88,6 +94,7 @@ struct CameraScreen: View {
         tile(title) {
             if let sink = capture.colorSinks[kind] {
                 PreviewTile(sink: sink, isSideways: true, isMirrored: kind == .trueDepth)
+                    .id(ObjectIdentifier(sink))
             }
         }
     }
@@ -96,6 +103,7 @@ struct CameraScreen: View {
         tile(title) {
             if let sink = capture.pointSinks[kind] {
                 PreviewTile(sink: sink, isMirrored: kind == .trueDepth)
+                    .id(ObjectIdentifier(sink))
             }
         }
     }
@@ -116,6 +124,8 @@ struct CameraScreen: View {
     private var controls: some View {
         HStack {
             Button { showsLibrary = true } label: { icon("film.stack", "Записи") }
+                // The clip being written must not be opened or deleted.
+                .disabled(capture.isRecording)
             Spacer()
             Button {
                 if capture.isRecording { capture.stopRecording() } else { capture.startRecording() }
@@ -134,7 +144,7 @@ struct CameraScreen: View {
             .disabled(!capture.isReady || capture.isSaving)
             .accessibilityLabel(capture.isRecording ? "Остановить запись" : "Начать запись")
             Spacer()
-            Button { showsSettings = true } label: { icon("slider.horizontal.3", "Точки") }
+            Button { showsSettings = true } label: { icon("slider.horizontal.3", "Настройки") }
         }
         .padding(.horizontal, 28)
         .disabled(capture.isSaving)
@@ -146,7 +156,7 @@ struct CameraScreen: View {
             Text(title).font(.caption2)
         }
         .foregroundStyle(.white)
-        .frame(width: 60)
+        .frame(width: 72)
     }
 
     private func turn(mirrored: Bool) -> some Gesture {

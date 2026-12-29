@@ -48,7 +48,8 @@ final class CaptureController: NSObject, ObservableObject {
     private static let minimumFreeBytes: Int64 = 1_000_000_000
 
     private let sessionQueue = DispatchQueue(label: "truecamera.session")
-    private let dataQueue = DispatchQueue(label: "truecamera.data", qos: .userInitiated)
+    private let dataQueue = DispatchQueue(label: "truecamera.data", qos: .userInitiated,
+                                          autoreleaseFrequency: .workItem)
 
     // Session queue only.
     private var session: AVCaptureSession?
@@ -57,6 +58,11 @@ final class CaptureController: NSObject, ObservableObject {
     private var audioOutput: AVCaptureAudioDataOutput?
     private var activeMode: CaptureMode?
     private var report = ""
+    private var wantsRunning = false
+    private var failures = 0
+
+    // Main queue only.
+    private var afterSaving: [() -> Void] = []
 
     // Data queue only.
     private var liveStyle = PointStyle()
@@ -64,6 +70,7 @@ final class CaptureController: NSObject, ObservableObject {
     private var latest: [SensorKind: DepthFrame] = [:]
     private var sceneRenderer: PointRenderer?
     private var lastSpaceCheck = Date.distantPast
+    private var reported: Set<SensorKind> = []
 
     override init() {
         super.init()
@@ -91,18 +98,11 @@ final class CaptureController: NSObject, ObservableObject {
     }
 
     func deactivate() {
-        // iOS gives a short time to close the files after the app leaves the screen.
-        var task = UIBackgroundTaskIdentifier.invalid
-        let end = {
-            guard task != .invalid else { return }
-            UIApplication.shared.endBackgroundTask(task)
-            task = .invalid
-        }
-        task = UIApplication.shared.beginBackgroundTask(expirationHandler: end)
+        sessionQueue.async { self.wantsRunning = false }
         stopRecording {
             self.sessionQueue.async {
-                self.session?.stopRunning()
-                DispatchQueue.main.async(execute: end)
+                // The person may have come back while the files were being closed.
+                if !self.wantsRunning { self.session?.stopRunning() }
             }
         }
     }
@@ -115,6 +115,7 @@ final class CaptureController: NSObject, ObservableObject {
     }
 
     private func resume() {
+        wantsRunning = true
         if let session {
             if !session.isRunning { session.startRunning() }
             return
@@ -153,6 +154,7 @@ final class CaptureController: NSObject, ObservableObject {
     }
 
     private func open(_ mode: CaptureMode) {
+        publish { $0.isReady = false }
         session?.stopRunning()
         session = nil
         streams = []
@@ -160,17 +162,22 @@ final class CaptureController: NSObject, ObservableObject {
         audioOutput = nil
         dataQueue.sync {
             latest = [:]
+            reported = []
             sceneRenderer = mode == .both ? PointRenderer() : nil
         }
+        for sink in Array(colorSinks.values) + Array(pointSinks.values) + [sceneSink] { sink.clear() }
+        if activeMode != mode { failures = 0 }
+        activeMode = mode
         do {
+            // A camera that keeps failing is treated like one that cannot be opened.
+            if failures > 2 { throw CaptureError("Камера несколько раз остановилась с ошибкой.") }
             try build(mode)
-            activeMode = mode
             session?.startRunning()
             let summary = streams.map {
                 let video = $0.format.video.formatDescription.dimensions, depth = $0.format.depth.formatDescription.dimensions
                 return "\($0.kind.fileName): видео \(video.width)×\(video.height), глубина \(depth.width)×\(depth.height)"
             }
-            let cost = (session as? AVCaptureMultiCamSession).map { "\nНагрузка: \($0.hardwareCost)" } ?? ""
+            let cost = (session as? AVCaptureMultiCamSession).map { "\nНагрузка: \($0.hardwareCost), нагрев \($0.systemPressureCost)" } ?? ""
             let text = "\(report)\nРежим: \(mode.title)\n\(summary.joined(separator: "\n"))\(cost)"
             publish {
                 $0.diagnostics = text
@@ -182,9 +189,13 @@ final class CaptureController: NSObject, ObservableObject {
             let text = report
             publish {
                 $0.diagnostics = text
-                $0.modes.removeAll { $0 == mode }
-                $0.message = "Режим «\(mode.title)» недоступен. \(error.localizedDescription)"
-                if let next = $0.modes.first { $0.select(next) }
+                let controller = $0
+                controller.modes.removeAll { $0 == mode }
+                controller.message = "Режим «\(mode.title)» недоступен. \(error.localizedDescription)"
+                if let next = controller.modes.first {
+                    controller.mode = next
+                    controller.sessionQueue.async { controller.open(next) }
+                }
             }
         }
     }
@@ -256,6 +267,10 @@ final class CaptureController: NSObject, ObservableObject {
         let points = stream.renderer.renderView(frame, style: style)
         if let points { pointSinks[stream.kind]?.show(points) }
         recorder?.addDepth(frame, points: points, meta: meta, from: stream.kind, at: time)
+        checkRecording()
+        if let text = stream.frameReport, reported.insert(stream.kind).inserted {
+            publish { $0.diagnostics += "\n" + text }
+        }
 
         guard let sceneRenderer else { return }
         latest[stream.kind] = frame
@@ -291,9 +306,22 @@ final class CaptureController: NSObject, ObservableObject {
         }
         isRecording = true
         recordingSince = .now
+        // iOS gives a short time to close the files if the app leaves the screen.
+        var task = UIBackgroundTaskIdentifier.invalid
+        let end = {
+            guard task != .invalid else { return }
+            UIApplication.shared.endBackgroundTask(task)
+            task = .invalid
+        }
+        task = UIApplication.shared.beginBackgroundTask(expirationHandler: end)
+        afterSaving = [end]
         UIApplication.shared.isIdleTimerDisabled = true
         sessionQueue.async {
-            let rotation = self.rotations.mapValues(\.videoRotationAngleForHorizonLevelCapture)
+            var rotation: [SensorKind: CGFloat] = [:]
+            for stream in self.streams {
+                let angle = self.rotations[stream.kind]?.videoRotationAngleForHorizonLevelCapture ?? 90
+                rotation[stream.kind] = (angle - stream.bufferAngle + 360).truncatingRemainder(dividingBy: 360)
+            }
             let audio = self.audioOutput?.recommendedAudioSettingsForAssetWriter(writingTo: .mov)
             do {
                 let recorder = try ClipRecorder(rotation: rotation, audioSettings: audio)
@@ -307,24 +335,27 @@ final class CaptureController: NSObject, ObservableObject {
         }
     }
 
+    /// Runs `completion` once the files are closed, or at once when nothing is being recorded.
     func stopRecording(then completion: (() -> Void)? = nil) {
+        guard isRecording else {
+            completion?()
+            return
+        }
+        if let completion { afterSaving.append(completion) }
+        guard !isSaving else { return }
+        isSaving = true
         // Passing through the session queue keeps a stop behind the start that came before it.
-        if isRecording { isSaving = true }
         sessionQueue.async {
             self.dataQueue.async {
                 guard let recorder = self.recorder else {
-                    self.publish {
-                        $0.recordingEnded()
-                        completion?()
-                    }
+                    self.publish { $0.recordingEnded() }
                     return
                 }
                 self.recorder = nil
                 recorder.finish { error in
                     self.publish {
-                        $0.recordingEnded()
                         if let error { $0.message = "Запись сохранена не полностью: \(error.localizedDescription)" }
-                        completion?()
+                        $0.recordingEnded()
                     }
                 }
             }
@@ -332,10 +363,14 @@ final class CaptureController: NSObject, ObservableObject {
     }
 
     private func recordingEnded() {
+        guard isRecording else { return }
         isRecording = false
         isSaving = false
         recordingSince = nil
         UIApplication.shared.isIdleTimerDisabled = false
+        let actions = afterSaving
+        afterSaving = []
+        actions.forEach { $0() }
     }
 
     private func stop(because reason: String) {
@@ -353,12 +388,22 @@ final class CaptureController: NSObject, ObservableObject {
         stop(because: "Камера остановилась: \(error?.localizedDescription ?? "неизвестная ошибка")")
         sessionQueue.async {
             guard let failed = note.object as? AVCaptureSession, failed === self.session, let mode = self.activeMode else { return }
+            self.failures += 1
             self.open(mode)
         }
     }
 
     @objc private func sessionInterrupted(_ note: Notification) {
-        stop(because: "Запись остановлена: камеру занял другой процесс.")
+        let reason = (note.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int)
+            .flatMap(AVCaptureSession.InterruptionReason.init(rawValue:))
+        let text = switch reason {
+        case .videoDeviceNotAvailableInBackground: "приложение было свёрнуто"
+        case .audioDeviceInUseByAnotherClient: "микрофон занят звонком или другим приложением"
+        case .videoDeviceInUseByAnotherClient: "камеру заняло другое приложение"
+        case .videoDeviceNotAvailableDueToSystemPressure: "iPhone перегрелся"
+        default: "камера стала недоступна"
+        }
+        stop(because: "Запись остановлена: \(text).")
     }
 
     @objc private func thermalStateChanged() {
