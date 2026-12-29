@@ -82,6 +82,8 @@ final class RenderTests: XCTestCase {
         style.colored = true
         try save(XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true), style: style)), "view_front.png")
         style.yaw = 0.5
+        // The turning point follows the subject over about a second.
+        for _ in 0..<60 { _ = try renderer.renderView(ball(wall: 2, isFront: true), style: style) }
         try save(XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true), style: style)), "view_turned.png")
     }
 

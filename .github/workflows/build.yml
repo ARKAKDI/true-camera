@@ -29,6 +29,8 @@ jobs:
       - name: Build for iPhone
         run: |
           set -o pipefail
+          # Not every runner image comes with the Metal compiler.
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
           xcodebuild -project TrueCamera.xcodeproj -scheme TrueCamera -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO build 2>&1 | tee build.log | grep -E 'error|warning: [^M]|BUILD' || { tail -50 build.log; exit 1; }
