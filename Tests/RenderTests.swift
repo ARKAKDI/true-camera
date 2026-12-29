@@ -59,6 +59,7 @@ final class RenderTests: XCTestCase {
         let renderer = try XCTUnwrap(PointRenderer())
         var style = PointStyle()
         style.colored = false
+        style.frontRange = 3
         let image = try XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true), style: style))
         try save(image, "view_white.png")
         XCTAssertEqual(CVPixelBufferGetWidth(image), 1080)
@@ -71,9 +72,39 @@ final class RenderTests: XCTestCase {
         XCTAssertLessThan(ballLight, 200, "dots must not merge into a solid shape")
         XCTAssertEqual(brightness(image, x: 0...1, y: 0.9...1), 0, "no data must stay black")
 
+        // Light comes from the upper left, so the ball must not look flat.
+        let lit = brightness(image, x: 0.5...0.56, y: 0.13...0.17)
+        let shaded = brightness(image, x: 0.77...0.83, y: 0.33...0.37)
+        XCTAssertGreaterThan(lit, shaded * 1.5)
+
         style.colored = true
+        style.frontRange = 1.2
+        try save(XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true), style: style)), "view_front.png")
         style.yaw = 0.5
         try save(XCTUnwrap(renderer.renderView(ball(wall: 2, isFront: true), style: style)), "view_turned.png")
+    }
+
+    func testCameraPreviewIsUpright() throws {
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 1920, 1440, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+        ] as CFDictionary, &buffer)
+        let frame = try XCTUnwrap(buffer)
+        CVPixelBufferLockBaseAddress(frame, [])
+        let luma = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(frame, 0))
+        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(frame, 0)
+        for y in 0..<1440 {
+            memset(luma + y * rowBytes, 0, 1920)
+            // Top left of the sensor is the top right of the portrait frame.
+            if y < 480 { memset(luma + y * rowBytes, 255, 640) }
+        }
+        memset(try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(frame, 1)), 128,
+               CVPixelBufferGetBytesPerRowOfPlane(frame, 1) * 720)
+        CVPixelBufferUnlockBaseAddress(frame, [])
+        let image = try XCTUnwrap(ColorPreview().render(frame))
+        XCTAssertGreaterThan(brightness(image, x: 0.75...0.95, y: 0.05...0.25), 200)
+        XCTAssertLessThan(brightness(image, x: 0.05...0.5, y: 0.05...0.9), 20)
+        XCTAssertLessThan(brightness(image, x: 0.5...0.95, y: 0.45...0.9), 20)
     }
 
     func testSceneShowsBothSides() throws {

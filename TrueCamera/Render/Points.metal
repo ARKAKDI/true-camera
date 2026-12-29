@@ -8,9 +8,13 @@ struct CloudUniforms {
     float2 depthSize;    // landscape sensor size
     uint2 grid;          // points along the sensor's long and short sides
     float focalPixels;   // focal length of the virtual camera in output pixels
-    float nearZ;
-    float farZ;
+    float maxZ;          // farther points are not drawn
+    float pointScale;    // dot size as a share of the gap between dots
+    float relief;        // 0 = flat colour, 1 = full light and shade
+    float4 levels[2];    // 8 rising distances that split the view into equal shares of points
+    float contrast;      // 0 = colour follows distance evenly, 1 = every colour covers an equal share
     uint palette;        // 0 = white, 1 = cold (rear), 2 = warm (front)
+    uint padding[2];
 };
 
 struct LineVertex {
@@ -33,12 +37,62 @@ static float3 gradient(float t, float3 a, float3 b, float3 c, float3 d) {
 
 static float3 paletteColor(uint palette, float t) {
     switch (palette) {
-        case 1: return gradient(t, float3(0.75, 0.95, 0.25), float3(0.15, 0.80, 0.55),
-                                float3(0.16, 0.45, 0.75), float3(0.35, 0.15, 0.60));
+        case 1: return gradient(t, float3(1.00, 0.95, 0.30), float3(0.15, 0.90, 0.50),
+                                float3(0.15, 0.50, 1.00), float3(0.55, 0.15, 0.85));
         case 2: return gradient(t, float3(1.00, 0.90, 0.45), float3(1.00, 0.50, 0.35),
                                 float3(0.90, 0.25, 0.45), float3(0.40, 0.12, 0.55));
         default: return float3(mix(1.0, 0.3, t));
     }
+}
+
+// Fast math may drop isfinite(), so look at the bits.
+static bool isMissing(float z) {
+    return (as_type<uint>(z) & 0x7f800000u) == 0x7f800000u || z < 0.05;
+}
+
+/// Mean depth of 3x3 pixels on the same surface as `center`. Evens out sensor noise for the lighting.
+static float smoothDepth(texture2d<float, access::read> depth, int2 at, float center) {
+    int2 last = int2(depth.get_width(), depth.get_height()) - 1;
+    float sum = 0, count = 0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            float z = depth.read(uint2(clamp(at + int2(x, y), int2(0), last))).r;
+            if (!isMissing(z) && abs(z - center) < center * 0.06) { sum += z; count += 1; }
+        }
+    }
+    return count > 0 ? sum / count : center;
+}
+
+/// Portrait camera space (x right, y down, z forward) for a pixel of the landscape sensor.
+static float3 unproject(float2 pixel, float z, constant CloudUniforms &u) {
+    return float3(-(pixel.y - u.intrinsics.w) / u.intrinsics.y, (pixel.x - u.intrinsics.z) / u.intrinsics.x, 1) * z;
+}
+
+/// Position in the palette, 0...1.
+static float paletteShare(float z, constant CloudUniforms &u) {
+    float nearest = u.levels[0].x, farthest = u.levels[1].w;
+    float even = saturate((z - nearest) / max(farthest - nearest, 0.01));
+    float equal = z >= farthest ? 1 : 0;
+    for (int i = 0; i < 7; i++) {
+        float a = u.levels[i / 4][i % 4], b = u.levels[(i + 1) / 4][(i + 1) % 4];
+        if (z >= a && z < b) { equal = (float(i) + (z - a) / max(b - a, 0.001)) / 7; }
+    }
+    return mix(even, equal, u.contrast);
+}
+
+/// Light from the upper left. Without it a face is one flat patch of colour.
+static float lighting(texture2d<float, access::read> depth, float2 pixel, float z, constant CloudUniforms &u) {
+    int step = max(2, int(u.depthSize.y / 160));
+    int2 at = int2(pixel);
+    float3 p[4];
+    int2 offsets[4] = { int2(step, 0), int2(-step, 0), int2(0, step), int2(0, -step) };
+    for (int i = 0; i < 4; i++) {
+        p[i] = unproject(pixel + float2(offsets[i]), smoothDepth(depth, at + offsets[i], z), u);
+    }
+    float3 normal = normalize(cross(p[0] - p[1], p[2] - p[3]));
+    if (normal.z > 0) { normal = -normal; }
+    float light = max(dot(normal, normalize(float3(-0.55, -0.6, -0.6))), 0.0);
+    return 0.15 + 0.95 * light;
 }
 
 vertex PointOut pointVertex(uint id [[vertex_id]],
@@ -52,21 +106,17 @@ vertex PointOut pointVertex(uint id [[vertex_id]],
     float2 cell = float2(id % u.grid.x, id / u.grid.x);
     float2 pixel = (cell + 0.5) / float2(u.grid) * u.depthSize;
     float z = depth.read(uint2(pixel)).r;
-    // Fast math may drop isfinite(), so look at the bits.
-    bool isInvalid = (as_type<uint>(z) & 0x7f800000u) == 0x7f800000u;
-    if (isInvalid || z < 0.05 || z > u.farZ) { return out; }
+    if (isMissing(z) || z > u.maxZ) { return out; }
 
-    // The sensor is landscape; turn it 90 degrees clockwise into portrait space.
-    float sensorX = (pixel.x - u.intrinsics.z) / u.intrinsics.x * z;
-    float sensorY = (pixel.y - u.intrinsics.w) / u.intrinsics.y * z;
-    float4 clip = u.transform * float4(-sensorY, sensorX, z, 1);
+    float4 clip = u.transform * float4(unproject(pixel, z, u), 1);
     if (clip.w < 0.05) { return out; }
 
     // Size follows the real gap between neighbouring samples, so that the dots never merge.
     float gap = z / u.intrinsics.y * u.depthSize.y / float(u.grid.y);
     out.position = clip;
-    out.size = clamp(gap * u.focalPixels / clip.w * 0.6, 1.5, 40.0);
-    out.color = paletteColor(u.palette, saturate((z - u.nearZ) / max(u.farZ - u.nearZ, 0.01)));
+    out.size = clamp(gap * u.focalPixels / clip.w * u.pointScale, 1.5, 40.0);
+    out.color = paletteColor(u.palette, paletteShare(z, u));
+    out.color = saturate(out.color * mix(1.0, lighting(depth, pixel, z, u), u.relief));
     return out;
 }
 

@@ -37,6 +37,7 @@ final class CaptureController: NSObject, ObservableObject {
     @Published var style = PointStyle() {
         didSet {
             let style = style
+            UserDefaults.standard.set(try? JSONEncoder().encode(style), forKey: Self.styleKey)
             dataQueue.async { self.liveStyle = style }
         }
     }
@@ -45,6 +46,7 @@ final class CaptureController: NSObject, ObservableObject {
     let pointSinks: [SensorKind: PreviewSink] = [.lidar: PreviewSink(), .trueDepth: PreviewSink()]
     let sceneSink = PreviewSink()
 
+    private static let styleKey = "pointStyle"
     private static let minimumFreeBytes: Int64 = 1_000_000_000
 
     private let sessionQueue = DispatchQueue(label: "truecamera.session")
@@ -74,6 +76,13 @@ final class CaptureController: NSObject, ObservableObject {
 
     override init() {
         super.init()
+        if let data = UserDefaults.standard.data(forKey: Self.styleKey),
+           var saved = try? JSONDecoder().decode(PointStyle.self, from: data) {
+            saved.yaw = 0
+            saved.pitch = 0
+            style = saved
+            dataQueue.async { self.liveStyle = saved }
+        }
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(sessionFailed), name: AVCaptureSession.runtimeErrorNotification, object: nil)
         center.addObserver(self, selector: #selector(sessionInterrupted), name: AVCaptureSession.wasInterruptedNotification, object: nil)
@@ -252,7 +261,7 @@ final class CaptureController: NSObject, ObservableObject {
     // MARK: Frames, on the data queue
 
     private func received(color pixels: CVPixelBuffer, from stream: SensorStream, at time: CMTime) {
-        colorSinks[stream.kind]?.show(pixels)
+        if let preview = stream.colorPreview.render(pixels) { colorSinks[stream.kind]?.show(preview) }
         recorder?.addColor(pixels, from: stream.kind, at: time)
         checkRecording()
     }
@@ -269,6 +278,12 @@ final class CaptureController: NSObject, ObservableObject {
         recorder?.addDepth(frame, points: points, meta: meta, from: stream.kind, at: time)
         checkRecording()
         if let text = stream.frameReport, reported.insert(stream.kind).inserted {
+            publish { $0.diagnostics += "\n" + text }
+        }
+        // Once, a few seconds in: tells apart "no frames" from "frames not shown".
+        if stream.depthFrames == 150 {
+            let text = "\(stream.kind.fileName): за 150 кадров глубины пришло \(stream.colorFrames) кадров видео, "
+                + "пропуски: \(stream.dropped), экран: \(colorSinks[stream.kind]?.state ?? "")"
             publish { $0.diagnostics += "\n" + text }
         }
 

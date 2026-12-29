@@ -49,8 +49,12 @@ final class SensorStream: NSObject, AVCaptureDataOutputSynchronizerDelegate {
     /// Clockwise turn that AVFoundation already applies to the buffers. Not zero on iPhones whose front
     /// sensor is mounted upright (17 series): there the system turns frames to the usual landscape.
     private(set) var bufferAngle: CGFloat = 0
-    /// Sizes and angles seen on the device, for the diagnostics screen. Data queue only.
+    /// What really arrives from the camera, for the diagnostics screen. Data queue only.
     private(set) var frameReport: String?
+    private(set) var colorFrames = 0
+    private(set) var depthFrames = 0
+    private(set) var dropped = "нет"
+    let colorPreview = ColorPreview()
 
     private let videoOutput = AVCaptureVideoDataOutput()
     private let depthOutput = AVCaptureDepthDataOutput()
@@ -148,11 +152,15 @@ final class SensorStream: NSObject, AVCaptureDataOutputSynchronizerDelegate {
     func dataOutputSynchronizer(_ synchronizer: AVCaptureDataOutputSynchronizer,
                                 didOutput collection: AVCaptureSynchronizedDataCollection) {
         if let video = collection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData,
-           !video.sampleBufferWasDropped, let pixels = CMSampleBufferGetImageBuffer(video.sampleBuffer) {
+           let pixels = video.sampleBufferWasDropped ? nil : CMSampleBufferGetImageBuffer(video.sampleBuffer) {
+            colorFrames += 1
             onColor?(self, pixels, video.timestamp)
+        } else if let video = collection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData {
+            dropped = "видео, причина \(video.droppedReason.rawValue)"
         }
         if let synced = collection.synchronizedData(for: depthOutput) as? AVCaptureSynchronizedDepthData,
            !synced.depthDataWasDropped {
+            depthFrames += 1
             let data = synced.depthData.depthDataType == kCVPixelFormatType_DepthFloat16
                 ? synced.depthData : synced.depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat16)
             let map = data.depthDataMap

@@ -2,12 +2,24 @@ import CoreVideo
 import Metal
 import simd
 
-struct PointStyle: Equatable {
+struct PointStyle: Equatable, Codable {
     var colored = true
     /// Points across the short side of the frame.
-    var density: Double = 140
+    var density: Double = 240
     /// Points farther than this many metres are not drawn.
     var range: Double = 4
+    /// The same for the front camera, where the subject is a face at arm's length.
+    var frontRange: Double = 1.2
+
+    /// Light and shade on surfaces, 0...1.
+    var relief: Double = 1
+    /// How strongly the palette is spread over crowded distances, 0...1.
+    var contrast: Double = 0.6
+    /// Dot size as a share of the gap between dots.
+    var pointScale: Double = 0.75
+
+    func range(isFront: Bool) -> Double { isFront ? frontRange : range }
+
     /// Turn of the view, in radians, set by dragging.
     var yaw: Float = 0
     var pitch: Float = 0
@@ -49,9 +61,13 @@ final class PointRenderer {
         var depthSize: SIMD2<Float>
         var grid: SIMD2<UInt32>
         var focalPixels: Float
-        var nearZ: Float
-        var farZ: Float
+        var maxZ: Float
+        var pointScale: Float
+        var relief: Float
+        var levels: (SIMD4<Float>, SIMD4<Float>)
+        var contrast: Float
         var palette: UInt32
+        var padding: (UInt32, UInt32) = (0, 0)
     }
 
     private struct LineVertex {
@@ -72,6 +88,8 @@ final class PointRenderer {
     private var pool: CVPixelBufferPool?
     private var zBuffer: MTLTexture?
     private var pivot: Float = 0
+    /// Smoothed distances that split the view into equal shares, by camera, for the palette.
+    private var levels: [Bool: SIMD8<Float>] = [:]
 
     init?() {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -112,7 +130,7 @@ final class PointRenderer {
     /// The cloud as its own camera sees it, turned by the style's yaw and pitch around the subject.
     func renderView(_ frame: DepthFrame, style: PointStyle) -> CVPixelBuffer? {
         let size = Self.outputSize(depthWidth: frame.width, depthHeight: frame.height)
-        updatePivot(frame.depth, range: Float(style.range))
+        updatePivot(frame.depth, range: Float(style.range(isFront: frame.isFront)))
         let long = Float(frame.width), short = Float(frame.height)
         let i = frame.intrinsics
         // After the turn to portrait the sensor's rows run right to left and its columns top to bottom.
@@ -173,12 +191,16 @@ final class PointRenderer {
             sources.append(source)
             let short = min(max(Int(style.density), 20), frame.height)
             let long = short * frame.width / frame.height
+            let maxZ = Float(style.range(isFront: frame.isFront))
+            let levels = updateLevels(frame, range: maxZ)
             var uniforms = CloudUniforms(
                 transform: transform,
                 intrinsics: SIMD4(frame.intrinsics.fx, frame.intrinsics.fy, frame.intrinsics.cx, frame.intrinsics.cy),
                 depthSize: SIMD2(Float(frame.width), Float(frame.height)),
                 grid: SIMD2(UInt32(long), UInt32(short)),
-                focalPixels: focalPixels, nearZ: 0.2, farZ: Float(style.range),
+                focalPixels: focalPixels, maxZ: maxZ,
+                pointScale: Float(style.pointScale), relief: Float(style.relief),
+                levels: (levels.lowHalf, levels.highHalf), contrast: Float(style.contrast),
                 palette: style.colored ? (frame.isFront ? 2 : 1) : 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<CloudUniforms>.stride, index: 0)
             encoder.setVertexTexture(sourceTexture, index: 0)
@@ -240,26 +262,57 @@ final class PointRenderer {
 
     /// Follows the median distance in the middle of the frame, so that the view turns around the subject.
     private func updatePivot(_ depth: CVPixelBuffer, range: Float) {
-        CVPixelBufferLockBaseAddress(depth, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(depth, .readOnly) }
-        guard let base = CVPixelBufferGetBaseAddress(depth) else { return }
-        let width = CVPixelBufferGetWidth(depth), height = CVPixelBufferGetHeight(depth)
-        let rowBytes = CVPixelBufferGetBytesPerRow(depth)
-        var samples: [Float] = []
-        for i in 0..<9 {
-            let row = (base + (height / 4 + height / 2 * i / 8) * rowBytes).assumingMemoryBound(to: Float16.self)
-            for j in 0..<9 {
-                let z = Float(row[width / 4 + width / 2 * j / 8])
-                if z.isFinite, z > 0.05, z < range { samples.append(z) }
-            }
-        }
+        let samples = Self.samples(depth, inset: 0.25, range: range)
         guard !samples.isEmpty else {
             if pivot == 0 { pivot = range / 2 }
             return
         }
-        samples.sort()
         let median = samples[samples.count / 2]
         pivot = pivot == 0 ? median : pivot + (median - pivot) * 0.1
+    }
+
+    /// Fits the palette to what is in view. A face gets the whole palette within a narrow depth.
+    private func updateLevels(_ frame: DepthFrame, range: Float) -> SIMD8<Float> {
+        var samples = Self.samples(frame.depth, inset: 0.05, range: range)
+        if frame.isFront, samples.count > 20 {
+            let limit = samples[samples.count / 20] + 0.35
+            samples.removeAll { $0 > limit }
+        }
+        guard samples.count > 20 else {
+            return levels[frame.isFront] ?? SIMD8((0..<8).map { 0.2 + (range - 0.2) * Float($0) / 7 })
+        }
+        var target = SIMD8<Float>()
+        for i in 0..<8 {
+            let share = 0.04 + 0.92 * Double(i) / 7
+            // Rising by at least 2 cm a step keeps a bare wall from flickering through the palette.
+            let level = samples[Int(Double(samples.count - 1) * share)]
+            target[i] = i == 0 ? level : max(level, target[i - 1] + 0.02)
+        }
+        let result = levels[frame.isFront].map { $0 + (target - $0) * 0.1 } ?? target
+        levels[frame.isFront] = result
+        return result
+    }
+
+    /// Valid distances on a sparse grid, sorted. `inset` is the share of each edge to skip.
+    private static func samples(_ depth: CVPixelBuffer, inset: Double, range: Float) -> [Float] {
+        CVPixelBufferLockBaseAddress(depth, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depth, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(depth) else { return [] }
+        let width = CVPixelBufferGetWidth(depth), height = CVPixelBufferGetHeight(depth)
+        let rowBytes = CVPixelBufferGetBytesPerRow(depth)
+        let steps = 16
+        func position(_ i: Int, _ size: Int) -> Int {
+            Int(Double(size - 1) * (inset + (1 - 2 * inset) * Double(i) / Double(steps - 1)))
+        }
+        var samples: [Float] = []
+        for i in 0..<steps {
+            let row = (base + position(i, height) * rowBytes).assumingMemoryBound(to: Float16.self)
+            for j in 0..<steps {
+                let z = Float(row[position(j, width)])
+                if z.isFinite, z > 0.05, z < range { samples.append(z) }
+            }
+        }
+        return samples.sorted()
     }
 
     // MARK: Buffers

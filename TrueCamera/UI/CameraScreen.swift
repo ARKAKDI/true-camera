@@ -93,7 +93,7 @@ struct CameraScreen: View {
     private func color(_ kind: SensorKind, _ title: String) -> some View {
         tile(title) {
             if let sink = capture.colorSinks[kind] {
-                PreviewTile(sink: sink, isSideways: true, isMirrored: kind == .trueDepth)
+                PreviewTile(sink: sink, isMirrored: kind == .trueDepth)
                     .id(ObjectIdentifier(sink))
             }
         }

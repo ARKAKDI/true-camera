@@ -27,26 +27,26 @@ final class PreviewSink {
         layer.enqueue(sample)
     }
 
+    var state: String {
+        layer.error.map { "ошибка \(($0 as NSError).code)" } ?? "исправен"
+    }
+
     func clear() { layer.flushAndRemoveImage() }
 }
 
 struct PreviewTile: UIViewRepresentable {
     let sink: PreviewSink
-    /// True for frames in the camera's native landscape orientation.
-    var isSideways = false
     var isMirrored = false
 
     func makeUIView(context: Context) -> Host { Host(sink: sink) }
 
     func updateUIView(_ view: Host, context: Context) {
-        view.isSideways = isSideways
         view.isMirrored = isMirrored
         view.setNeedsLayout()
     }
 
     final class Host: UIView {
         private let display: AVSampleBufferDisplayLayer
-        var isSideways = false
         var isMirrored = false
 
         init(sink: PreviewSink) {
@@ -64,12 +64,9 @@ struct PreviewTile: UIViewRepresentable {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             display.setAffineTransform(.identity)
-            display.bounds = CGRect(origin: .zero, size: isSideways
-                                    ? CGSize(width: bounds.height, height: bounds.width) : bounds.size)
+            display.bounds = CGRect(origin: .zero, size: bounds.size)
             display.position = CGPoint(x: bounds.midX, y: bounds.midY)
-            var transform = CGAffineTransform(rotationAngle: isSideways ? .pi / 2 : 0)
-            if isMirrored { transform = transform.concatenating(CGAffineTransform(scaleX: -1, y: 1)) }
-            display.setAffineTransform(transform)
+            if isMirrored { display.setAffineTransform(CGAffineTransform(scaleX: -1, y: 1)) }
             CATransaction.commit()
         }
     }
