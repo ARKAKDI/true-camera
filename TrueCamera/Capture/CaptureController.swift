@@ -93,6 +93,8 @@ final class CaptureController: NSObject, ObservableObject {
 
     /// Safe to call every time the app becomes active.
     func activate() {
+        // Unit tests run inside the app, and a permission prompt would get in their way.
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         AVCaptureDevice.requestAccess(for: .video) { allowed in
             guard allowed else {
                 DispatchQueue.main.async {

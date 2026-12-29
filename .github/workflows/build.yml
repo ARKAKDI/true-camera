@@ -37,12 +37,15 @@ jobs:
           if-no-files-found: error
       # Same job on purpose: a second macOS runner can wait in the queue for a long time.
       - name: Test on the simulator
+        timeout-minutes: 12
         run: |
           set -o pipefail
           mkdir -p "$PWD/test-out"
           DEVICE=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for r, l in json.load(sys.stdin)["devices"].items() if "iOS" in r for d in l if "iPhone" in d["name"]))')
+          xcrun simctl bootstatus "$DEVICE" -b | tail -2
           TEST_RUNNER_OUT_DIR="$PWD/test-out" xcodebuild -project TrueCamera.xcodeproj -scheme TrueCamera \
-            -destination "id=$DEVICE" -derivedDataPath build test 2>&1 | tee test.log | grep -E 'error|Test Case|TEST' || { tail -50 test.log; exit 1; }
+            -destination "id=$DEVICE" -derivedDataPath build \
+            -parallel-testing-enabled NO -test-timeouts-enabled YES -maximum-test-execution-time-allowance 90 test 2>&1 | tee test.log | grep -E 'error|Test Case|TEST' || { tail -50 test.log; exit 1; }
           python3 -m venv venv && venv/bin/pip -q install numpy
           venv/bin/python tools/read_depth.py test-out/lidar_depth.tcd
       - uses: actions/upload-artifact@v4
