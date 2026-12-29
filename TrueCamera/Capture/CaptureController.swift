@@ -42,7 +42,7 @@ final class CaptureController: NSObject, ObservableObject {
         }
     }
 
-    let colorSinks: [SensorKind: PreviewSink] = [.lidar: PreviewSink(), .trueDepth: PreviewSink()]
+    let colorSinks: [SensorKind: ImageSink] = [.lidar: ImageSink(), .trueDepth: ImageSink()]
     let pointSinks: [SensorKind: PreviewSink] = [.lidar: PreviewSink(), .trueDepth: PreviewSink()]
     let sceneSink = PreviewSink()
 
@@ -176,7 +176,9 @@ final class CaptureController: NSObject, ObservableObject {
             reported = []
             sceneRenderer = mode == .both ? PointRenderer() : nil
         }
-        for sink in Array(colorSinks.values) + Array(pointSinks.values) + [sceneSink] { sink.clear() }
+        colorSinks.values.forEach { $0.clear() }
+        pointSinks.values.forEach { $0.clear() }
+        sceneSink.clear()
         if activeMode != mode { failures = 0 }
         activeMode = mode
         do {
@@ -263,7 +265,7 @@ final class CaptureController: NSObject, ObservableObject {
     // MARK: Frames, on the data queue
 
     private func received(color pixels: CVPixelBuffer, from stream: SensorStream, at time: CMTime) {
-        if let preview = stream.colorPreview.render(pixels) { colorSinks[stream.kind]?.show(preview) }
+        if let image = stream.colorPreview.image(pixels) { colorSinks[stream.kind]?.show(image) }
         recorder?.addColor(pixels, from: stream.kind, at: time)
         checkRecording()
     }
@@ -285,7 +287,7 @@ final class CaptureController: NSObject, ObservableObject {
         // Once, a few seconds in: tells apart "no frames" from "frames not shown".
         if stream.depthFrames == 150 {
             let text = "\(stream.kind.fileName): за 150 кадров глубины пришло \(stream.colorFrames) кадров видео, "
-                + "пропуски: \(stream.dropped), экран: \(colorSinks[stream.kind]?.state ?? "")"
+                + "пропуски: \(stream.dropped), яркость видео: \(stream.brightness)"
             publish { $0.diagnostics += "\n" + text }
         }
 

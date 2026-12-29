@@ -1,12 +1,41 @@
 import AVFoundation
 import SwiftUI
 
-/// Shows pixel buffers on screen as soon as they arrive.
-final class PreviewSink {
-    let layer = AVSampleBufferDisplayLayer()
+/// What a preview tile puts on screen.
+protocol PreviewSource: AnyObject {
+    var layer: CALayer { get }
+    func clear()
+}
+
+/// Shows small still pictures one after another.
+final class ImageSink: PreviewSource {
+    let layer = CALayer()
 
     init() {
-        layer.videoGravity = .resizeAspectFill
+        layer.contentsGravity = .resizeAspectFill
+        layer.masksToBounds = true
+    }
+
+    func show(_ image: CGImage) { set(image) }
+    func clear() { set(nil) }
+
+    private func set(_ image: CGImage?) {
+        DispatchQueue.main.async { [layer] in
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.contents = image
+            CATransaction.commit()
+        }
+    }
+}
+
+/// Shows pixel buffers on screen as soon as they arrive.
+final class PreviewSink: PreviewSource {
+    private let display = AVSampleBufferDisplayLayer()
+    var layer: CALayer { display }
+
+    init() {
+        display.videoGravity = .resizeAspectFill
     }
 
     func show(_ pixels: CVPixelBuffer) {
@@ -23,19 +52,15 @@ final class PreviewSink {
         if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true) as? [NSMutableDictionary] {
             attachments.first?[kCMSampleAttachmentKey_DisplayImmediately] = true
         }
-        if layer.status == .failed { layer.flush() }
-        layer.enqueue(sample)
+        if display.status == .failed { display.flush() }
+        display.enqueue(sample)
     }
 
-    var state: String {
-        layer.error.map { "ошибка \(($0 as NSError).code)" } ?? "исправен"
-    }
-
-    func clear() { layer.flushAndRemoveImage() }
+    func clear() { display.flushAndRemoveImage() }
 }
 
 struct PreviewTile: UIViewRepresentable {
-    let sink: PreviewSink
+    let sink: any PreviewSource
     var isMirrored = false
 
     func makeUIView(context: Context) -> Host { Host(sink: sink) }
@@ -46,10 +71,10 @@ struct PreviewTile: UIViewRepresentable {
     }
 
     final class Host: UIView {
-        private let display: AVSampleBufferDisplayLayer
+        private let display: CALayer
         var isMirrored = false
 
-        init(sink: PreviewSink) {
+        init(sink: any PreviewSource) {
             display = sink.layer
             super.init(frame: .zero)
             backgroundColor = .black

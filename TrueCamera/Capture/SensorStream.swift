@@ -54,6 +54,7 @@ final class SensorStream: NSObject, AVCaptureDataOutputSynchronizerDelegate {
     private(set) var colorFrames = 0
     private(set) var depthFrames = 0
     private(set) var dropped = "нет"
+    private(set) var brightness = -1
     let colorPreview = ColorPreview()
 
     private let videoOutput = AVCaptureVideoDataOutput()
@@ -154,6 +155,7 @@ final class SensorStream: NSObject, AVCaptureDataOutputSynchronizerDelegate {
         if let video = collection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData,
            let pixels = video.sampleBufferWasDropped ? nil : CMSampleBufferGetImageBuffer(video.sampleBuffer) {
             colorFrames += 1
+            if colorFrames % 30 == 0 { brightness = ColorPreview.brightness(pixels) }
             onColor?(self, pixels, video.timestamp)
         } else if let video = collection.synchronizedData(for: videoOutput) as? AVCaptureSynchronizedSampleBufferData {
             dropped = "видео, причина \(video.droppedReason.rawValue)"

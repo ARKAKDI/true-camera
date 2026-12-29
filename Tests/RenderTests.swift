@@ -102,7 +102,13 @@ final class RenderTests: XCTestCase {
         memset(try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(frame, 1)), 128,
                CVPixelBufferGetBytesPerRowOfPlane(frame, 1) * 720)
         CVPixelBufferUnlockBaseAddress(frame, [])
-        let image = try XCTUnwrap(ColorPreview().render(frame))
+        let picture = try XCTUnwrap(ColorPreview().image(frame))
+        XCTAssertEqual(ColorPreview.brightness(frame), 30, accuracy: 6)
+        CVPixelBufferCreate(nil, picture.width, picture.height, kCVPixelFormatType_32BGRA, [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
+        ] as CFDictionary, &buffer)
+        let image = try XCTUnwrap(buffer)
+        CIContext().render(CIImage(cgImage: picture), to: image)
         XCTAssertGreaterThan(brightness(image, x: 0.75...0.95, y: 0.05...0.25), 200)
         XCTAssertLessThan(brightness(image, x: 0.05...0.5, y: 0.05...0.9), 20)
         XCTAssertLessThan(brightness(image, x: 0.5...0.95, y: 0.45...0.9), 20)

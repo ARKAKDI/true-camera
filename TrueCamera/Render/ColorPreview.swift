@@ -2,36 +2,35 @@ import CoreImage
 import CoreVideo
 import Metal
 
-/// Makes small upright copies of camera frames for the screen.
+/// Makes small upright pictures of camera frames for the screen.
 /// Showing the camera's own buffers holds them back from the camera, which has only a few.
 final class ColorPreview {
-    static let size = (width: 540, height: 720)
+    static let size = CGSize(width: 540, height: 720)
 
     private let context = MTLCreateSystemDefaultDevice().map { CIContext(mtlDevice: $0) } ?? CIContext()
-    private var pool: CVPixelBufferPool?
 
-    /// `pixels` is landscape, as the camera delivers it. The copy is portrait and fills the frame.
-    func render(_ pixels: CVPixelBuffer) -> CVPixelBuffer? {
-        if pool == nil {
-            CVPixelBufferPoolCreate(nil, nil, [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                kCVPixelBufferWidthKey as String: Self.size.width,
-                kCVPixelBufferHeightKey as String: Self.size.height,
-                kCVPixelBufferMetalCompatibilityKey as String: true,
-                kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
-            ] as CFDictionary, &pool)
-        }
-        guard let pool else { return nil }
-        var output: CVPixelBuffer?
-        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &output)
-        guard let output else { return nil }
-        let target = CGRect(x: 0, y: 0, width: Self.size.width, height: Self.size.height)
+    /// `pixels` is landscape, as the camera delivers it. The picture is portrait and fills the frame.
+    func image(_ pixels: CVPixelBuffer) -> CGImage? {
+        let target = CGRect(origin: .zero, size: Self.size)
         let upright = CIImage(cvPixelBuffer: pixels).oriented(.right)
         let scale = max(target.width / upright.extent.width, target.height / upright.extent.height)
         let scaled = upright.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let centred = scaled.transformed(by: CGAffineTransform(translationX: target.midX - scaled.extent.midX,
                                                                y: target.midY - scaled.extent.midY))
-        context.render(centred, to: output, bounds: target, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
-        return output
+        return context.createCGImage(centred, from: target)
+    }
+
+    /// Average brightness of a camera frame, 0...255, from a sparse grid. For the diagnostics screen.
+    static func brightness(_ pixels: CVPixelBuffer) -> Int {
+        CVPixelBufferLockBaseAddress(pixels, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixels, 0)?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+        let rowBytes = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
+        let width = CVPixelBufferGetWidth(pixels), height = CVPixelBufferGetHeight(pixels)
+        var sum = 0
+        for y in 0..<16 {
+            for x in 0..<16 { sum += Int(base[y * height / 16 * rowBytes + x * width / 16]) }
+        }
+        return sum / 256
     }
 }
