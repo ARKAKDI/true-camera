@@ -60,3 +60,22 @@ jobs:
           path: |
             test-out
             *.log
+
+  # Keeps one "latest" release with the newest build that passed the tests.
+  release:
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          (cd test-output/test-out && zip -qr "$GITHUB_WORKSPACE/test-pictures.zip" ./*.png ./*.mov)
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest --prerelease --target "$GITHUB_SHA" --title "True Camera, последняя сборка" \
+            --notes "TrueCamera.ipa ставится на iPhone по инструкции из README. Сборка ${GITHUB_SHA::7}." \
+            TrueCamera-ipa/TrueCamera.ipa test-pictures.zip
